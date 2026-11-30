@@ -1,19 +1,46 @@
 """Helper programs outside of MediaMaker (VLC, xdg-open, a terminal): started in the background, the main window stays usable."""
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
+import sys
 from typing import Callable, Optional
 
 from PySide6 import QtCore
+
+
+def clean_environment(environ=None, bundle: Optional[str] = None) -> dict:
+    """The environment for the programs we start. In the AppImage (PyInstaller) some variables point into the bundle (QT_PLUGIN_PATH, QML2_IMPORT_PATH, XDG_DATA_DIRS, ...):
+    a program of the system that is started through xdg-open (the media player: a Qt program of another version) would load the Qt plugins of the bundle and stop
+    with "Cannot mix incompatible Qt library". So every part of a path variable that lies inside the bundle is removed (the variable too, if nothing is left).
+    Outside of the AppImage (no bundle) the environment is returned as it is."""
+    environ = dict(os.environ if environ is None else environ)
+    if bundle is None:
+        found = [getattr(sys, "_MEIPASS", ""), environ.get("APPDIR", "")] if getattr(sys, "frozen", False) else []    # (APPDIR: where the AppImage is mounted)
+    else:
+        found = [bundle]
+    for root in [x.rstrip("/") for x in found if x and x.rstrip("/")]:
+        for name, value in list(environ.items()):
+            if root not in value:
+                continue
+            old = [x for x in value.split(os.pathsep) if x]
+            parts = [x for x in old if x.rstrip("/") != root and not x.startswith(root + "/")]
+            if len(parts) == len(old):
+                continue                                          # (the bundle is only part of a longer text, not of a path: leave it)
+            if parts:
+                environ[name] = os.pathsep.join(parts)
+            else:
+                del environ[name]
+    return environ
 
 
 def run_external(cmd: list) -> tuple:
     """Runs the program and waits for it to end. Returns (return code, error text); the error text is empty on success. A program that
     does not exist or cannot be started gives return code -1 and the reason."""
     try:
-        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=clean_environment())
     except OSError as e:
         return -1, str(e)
     return res.returncode, res.stderr.decode(errors="replace")[-300:] if res.returncode else ""

@@ -82,9 +82,14 @@ class QPoint(Base):
 
 
 class QUrl(Base):
+    methods = {"toString"}
+
     @staticmethod
     def fromLocalFile(path):
         return ("file", path)
+
+    def _ret_toString(self):
+        return self._args[0] if self._args else ""
 
 
 class QTimer(QObject):

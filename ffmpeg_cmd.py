@@ -321,7 +321,7 @@ def build_command(job: Job, ffmpeg: str = "ffmpeg", chapters_file: Optional[str]
     # DVD: the times of the stream jump (a new cell, a new program chain: the time starts again somewhere in the file). With -copyts ffmpeg does not correct that, and cutting by
     # absolute times then loses every picture after the jump (measured: a file of two pieces of 8 s each gave 202 of 400 frames). Without -copyts ffmpeg makes the times continuous,
     # so DVD mode cuts by relative times, as the VB6 program did (-ss, then trim). The subtitles then need the start times of the files for their list.
-    relative = stream_times == "auto" and dvd.is_dvd_structure([s.path for s in segs])
+    relative = stream_times == "auto" and dvd.all_vob([s.path for s in segs])          # (also VOB files of several title sets: the jumps of the time stamps are in each of them)
     if relative:
         stream_times = None
         segs = dvd.effective_segments(segs, path_map)        # neighbouring parts that continue each other are read as ONE stream (the seam loses nothing then), see dvd.mergeable

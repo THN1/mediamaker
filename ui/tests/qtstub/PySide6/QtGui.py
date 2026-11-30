@@ -110,3 +110,13 @@ def _system_font(kind):
 
 
 QFontDatabase.systemFont = staticmethod(_system_font)
+
+
+class QDesktopServices:
+    """Test: openUrl only notes the address (QDesktopServices.opened)."""
+    opened = []
+
+    @staticmethod
+    def openUrl(url):
+        QDesktopServices.opened.append(url.toString() if hasattr(url, "toString") else url)
+        return True

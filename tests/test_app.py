@@ -6,6 +6,7 @@ The user interface runs against the Qt replacement in ui/tests/qtstub, the playb
 import base64
 import dataclasses
 import json
+import inspect
 import os
 import shutil
 import subprocess
@@ -372,7 +373,7 @@ def test_profiles(tmp, videos):
     check(len(bad(ar="48")) == 1 and bad(ar="44100") == [] and len(bad(acodec_out="")) == 1, "ar, Codec")
     check(validate_options({"crop": "72", "floor": "2", "multitrack": "off"}) == [], "options valid")
     check(len(validate_options({"crop": "-1"})) == 1 and len(bad(pad="yes")) == 1 and bad(pad="on") == [] and bad(pad="off") == [] and len(bad(pad="True")) == 1
-          and len(validate_options({"multitrack": "maybe"})) == 1 and validate_options({"multitrack": "on"}) == []
+          and len(validate_options({"multitrack": "maybe"})) == 1 and validate_options({"multitrack": "on"}) == [] and validate_options({"multitrack": "dvd"}) == []
           and len(validate_options({"audio": "0"})) == 1, "options invalid")
     check(valid_profile_name("My profile [1]") is None and valid_profile_name("a=b") and valid_profile_name("[x") and
           valid_profile_name("  "), "profile names")
@@ -869,8 +870,8 @@ def watch_actions(win):
     win.bars = []
     real_begin, real_note, real_end, real_bar = win.begin_action, win.action_note, win.end_action, win.bar
 
-    def begin(message, cancel, block=False, text=None):
-        ok = real_begin(message, cancel, block, text)
+    def begin(message, cancel, block=False, text=None, percent=1.0):
+        ok = real_begin(message, cancel, block, text, percent)
         if ok:
             win.dialogs.append(ActionRecord(message, cancel))
         return ok
@@ -880,10 +881,10 @@ def watch_actions(win):
         if win._action is not None and win.dialogs:
             win.dialogs[-1].texts.append(win._action["text"])
 
-    def end():
+    def end(**kw):
         if win._action is not None and win.dialogs:
             win.dialogs[-1].closed = True
-        real_end()
+        real_end(**kw)
     win.begin_action, win.action_note, win.end_action = begin, note, end
     win.bar = lambda percent, text: (win.bars.append((percent, text)), real_bar(percent, text))[1]
 
@@ -1324,6 +1325,21 @@ def test_marker_start(tmp, videos):
         check(player._awaiting_position is None and player._muted is False and mp.mutes[-1] is False, "play() ends the approach and switches the sound on")
         player.seekable.emit(True)
         check(mp.calls.count(("set_time", 41_000)) == 1, "no further jump after play()")
+        # events come in the VLC thread: only queued there, the Qt thread emits the signals (no Qt call from a thread that Qt does not know)
+        mp.state = 5
+        player.show_at(7000)
+        mp.calls.clear()
+        player._on_seekable(True)
+        check(("set_time", 7000) not in mp.calls and len(player._event_queue) == 1, "event of the VLC thread: queued, no signal yet")
+        player._on_time(55)
+        player._drain_events()
+        check(("set_time", 7000) in mp.calls and len(player._event_queue) == 0, f"the Qt thread emits the queued signals: {mp.calls}")
+        player.play()
+        player._on_seekable(True)
+        player._closed = True
+        player._drain_events()
+        player._closed = False
+        check(len(player._event_queue) == 0, "after the shutdown queued events are dropped")
         mp.state = 5
         QTimer.pending.clear()
         player.show_at(5000)                                        # state stopped: again via start-time
@@ -1759,8 +1775,8 @@ def test_info(tmp, videos):
     big = frmInfo(rows, summary, win)
     fonts = big.called("setFont")
     check(big.called("resize")[-1] == (1375, 525) and big.called("setMinimumSize")[-1] == (650, 300) and fonts
-          and abs(fonts[-1][0].pointSizeF() - 1.25 * dialog.font().pointSizeF()) < 0.01 and big.lvwInfo.called("setFont") and big.cmdClose.called("setFont"),
-          f"125 %: window 1375 x 525, font 1.25 times as big: {big.called('resize')[-1]} {fonts and fonts[-1][0].pointSizeF()}")
+          and abs(fonts[-1][0].pointSizeF() - win.centralWidget().font().pointSizeF()) < 0.01 and big.lvwInfo.called("setFont") and big.cmdClose.called("setFont"),
+          f"125 %: window 1375 x 525, the font of the main window (its central widget is scaled by UI_SCALE in the program): {big.called('resize')[-1]} {fonts and fonts[-1][0].pointSizeF()}")
     del win.UI_SCALE
     print("Information: OK (segment overview, position in the finished film, summary, menu, dialog, size follows the main window)")
 
@@ -2056,8 +2072,10 @@ def test_save_video(tmp, videos):
     check(asked[0][1] == os.path.join(videos, "output.mp4"), f"several source files: suggestion output.mp4 in the folder of the last file: {asked[0][1]}")
     check(os.path.exists(result) and abs(probe(result).video.frames - expected) <= 1, f"result file with the expected {expected} frames: {probe(result).video.frames if os.path.exists(result) else None}")
     check(win.messages[-1].startswith("File was saved in 00:00:") and "differs" not in win.messages[-1], f"message after saving: {win.messages[-1]!r}")
-    check(bars[0] == (1, "Preparing job...") and any(t.startswith("Saving to target output file...  ") and t.endswith("%") or "remaining" in t for _, t in bars[1:-1])
+    check(bars[0] == (1.0, "Preparing job...") and any(t.startswith("Preparing job...  ") and "remaining" in t for _, t in bars[1:-1]) and any(t.startswith("Saving to target output file...  ") and t.endswith("%") or "remaining" in t for _, t in bars[1:-1])
           and bars[-1] == (0, "") and win._bar == (0, ""), f"progress bar: {bars[:3]} ... {bars[-1]}")
+    percents = [pct for pct, _ in bars]
+    check(all(b >= a for a, b in zip(percents, percents[1:-1])), f"the bar only moves forward through the phases: {percents}")
     check(max(pct for pct, _ in bars) == 100 and win._render is None and win._render_worker is None, "100 % at the end, nothing is running any more")
     enabled = lambda action: [a[0] for a in action.called("setEnabled")]
     check(enabled(win.cmdCancelButton)[-2:] == [True, False] and enabled(win.mnuSaveMP4)[-2:] == [False, True] and enabled(win.mnuSaveAVI)[-2:] == [False, True]
@@ -2082,7 +2100,7 @@ def test_save_video(tmp, videos):
     names = iter([result])
     win.mnuSaveMP4_Click()
     check(fake_runs[-1][0][-1] == result and ask_calls == [], "existing file chosen with its extension (dialog confirmed): saved without asking again")
-    check(any(t == "Saving to target output file...  50.0 %   remaining 0:10" for _, t in bars), f"percent and remaining time in the bar: {bars[-3:]}")
+    check(any(t.startswith("Saving to target output file...  ") and t.endswith("%   remaining 0:10") for _, t in bars), f"percent and remaining time in the bar: {bars[-3:]}")
     check(ask_save_file_options_ok(), "the file dialog is called without options that disable its own overwrite check")
     stem = os.path.join(out_dir, "film")                          # film.mp4 exists (result)
     asked.clear()
@@ -2291,14 +2309,14 @@ def test_example_ini(tmp, videos):
           "batch, player and dialog_style are set in options=")
     check(all(st.get("settings", k) is None for k in ("batch", "player", "dialog_style", "vlc_args", "hide_messages")), "no standalone lines for the settings that moved into options=")
     check(not st.migrate_legacy_keys(), "nothing is left to migrate")
-    check(validate_options({**default_options(), **st.options}) == [] and validate_profile(st.profile) == [] and len(st.profiles) == 11, "options, profile and the 11 profiles are valid")
+    check(validate_options({**default_options(), **st.options}) == [] and validate_profile(st.profile) == [] and len(st.profiles) == 13, "options, profile and the 13 profiles are valid")
     check(dialogs.set_style(st.get("settings", "dialog_style")) == "tabs", "dialog_style value is understood")
     before = open(ini, "rb").read().split(b"\r\n")
     st.set_option("crop", "70")
     st.save()
     after = open(ini, "rb").read().split(b"\r\n")
     changed = [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
-    check(len(before) == len(after) and len(changed) == 1 and any(l.startswith(b"; Everything that Edit => Options can set") for l in after),
+    check(len(before) == len(after) and len(changed) == 1 and any(l.startswith(b"; Everything that Config => Options can set") for l in after),
           f"changing an option replaces one line, the comments stay: {changed}")
     print("Example INI: OK (settings, comments, still valid)")
 
@@ -2349,7 +2367,7 @@ def test_options_in_options_string(tmp, videos):
           and validate_options({"player": "embed", "dialog_style": "list", "batch": "~/a.sh"}) == [], "checking")
     check(all(k in DEFAULT_TOOLTIPS for k in ("batch", "player", "dialog_style", "vlc_args", "hide_messages")), "explanations")
     restart = [k for k in default_options() if "next start" in DEFAULT_TOOLTIPS.get(k, "")]
-    check(sorted(restart) == ["hide_messages", "player", "vlc_args"], f"the explanations of the options that act only after a restart say so: {restart}")
+    check(sorted(restart) == ["hide_messages", "player", "update_check", "vlc_args"], f"the explanations of the options that act only after a restart say so: {restart}")
     # window: migration at the start of the window, dialog style applied after the options dialog
     open(ini, "w", encoding="utf-8").write('[settings]\nbatch=~/job.sh\n')
     win = make_window(work)
@@ -2416,7 +2434,7 @@ def test_delogo(tmp, videos):
     seg, seg2 = win.segments
     geo = lambda: (lambda g: (g.x(), g.y(), g.width(), g.height()))(frame.geometry())
     cursors = lambda: [repr(a[0]).split(".")[-1] for a in frame.called("setCursor")]
-    check(win.delogo_area() == (544, 0, 513, 289) and not frame.isVisible(), "preview area 513 x 289, the rectangle is hidden at first")
+    check(win.delogo_area() == (544, 0, 513, 289) and not frame.isVisible(), "the picture (16:9) in the preview area 513 x 289, the rectangle is hidden at first")
     # --- Shift: RemoveLogo instead (tested in test_removelogo); the Shift state is used once
     win.monochrome = lambda frame_number: ""
     win.cmdCommand_MouseDown(6, 1, 1, 5, 5)
@@ -3319,8 +3337,35 @@ def test_cutpoint(tmp, videos):
     win.bars.clear()
     win.mnuCutPoints_Click()
     shown = [(p, t) for p, t in win.bars]
-    check(shown[0] == (1, "Creating preview...") and (5.0, "Creating preview...  making the masks") in shown and (43.0, "Creating preview...  making the clip, 40 %") in shown and shown[-1] == (0, ""),
-          f"the clip around a cut in the bar: the masks (5 %), then the clip with ffmpeg's percentage mapped to 5 to 100 %: {shown}")
+    timed_texts = [t for _, t in shown if t.startswith("Creating preview...  ") and t.endswith("s") or "remaining" in t]
+    percents = [p for p, _ in shown]
+    check(shown[0] == (1, "Creating preview...") and timed_texts and all(b >= a for a, b in zip(percents, percents[1:-1])) and max(percents) > 50 and shown[-1] == (0, "")
+          and not any("making the" in t for _, t in shown), f"the clip around a cut in the bar: estimated in two phases (the cuts reached, the clip), percent and remaining time, only forward: {shown}")
+    check(win._job_plan is None and win._timed is None and not win.action_running(), "after the job: the plan and the timer are gone")
+    # --- the estimate: a jump (-ss) is a few seconds; in DVD mode ffmpeg runs through the film up to both cuts: what is read (size x place / speed) or decoded (film seconds / rate), the slower one
+    job = win.cutpoint_job(0)
+    win._read_speed = 1e6
+    est = win.cutpoint_estimate(job)
+    check(est["phases"][0] == ("seek", 3.0) and est["phases"][1][0] == "clip" and est["phases"][1][1] >= 1.0 and est["film"] == 0.0, f"not DVD: a jump: {est}")
+    import dvd
+    real_is_dvd, real_effective = dvd.is_dvd_structure, dvd.effective_segments
+    dvd.is_dvd_structure, dvd.effective_segments = (lambda paths: True), (lambda segs, path_map=None: segs)
+    try:
+        film = sum(max(0, s.start) / float(s.fps) for s in job.segments)
+        size = lambda s: os.path.getsize(s.path)
+        read = lambda speed: sum(size(s) * min(1.0, max(0, s.start) / max(s.total_frames, 1)) / speed for s in job.segments)
+        win._seek_rate = None
+        slow = win.cutpoint_estimate(job)
+        win._read_speed = 1e9
+        fast = win.cutpoint_estimate(job)
+        win._seek_rate = 1.0
+        measured = win.cutpoint_estimate(job)
+    finally:
+        dvd.is_dvd_structure, dvd.effective_segments, win._seek_rate = real_is_dvd, real_effective, None
+    import phases as PH
+    check(abs(slow["phases"][0][1] - max(read(1e6), film / PH.DECODE_RATIO, 3.0)) < 1e-6 and abs(slow["film"] - film) < 1e-9, f"DVD, slow drive: the reading decides: {slow}")
+    check(abs(fast["phases"][0][1] - max(film / PH.DECODE_RATIO, 3.0, read(1e9))) < 1e-6 and abs(measured["phases"][0][1] - max(film, read(1e9), 3.0)) < 1e-6, f"DVD, fast drive: the decoding decides, and the rate of the last clip is used: {fast} {measured}")
+    win._read_speed = None
     cmd = commands[0]
     graph = cmd[cmd.index("-filter_complex") + 1]
     check(cmd.count("-i") == 2 and "concat=n=2" in graph and graph.count("setsar=1") == 2 and "scale=720:576" in graph and graph.count("drawtext=text='Note\\: cropping, delogo and resizing functions disabled!'") == 2
@@ -3594,6 +3639,19 @@ def test_player_recovery():
         check(mp2.calls_play == 1 and mp2.media.options == [":start-time=5.000"] and mp2.media.path == "/nas/film.ts", "the last position is requested again from the new one")
         check(wait_for(lambda: mp1.stops == 2 and mp1.released), "the old one is stopped (again) and released in a thread of its own")
         check(player._old_players == [mp1] and player._old_callbacks, "old player and callbacks stay referenced (libvlc may still call them)")
+        # --- after clear() (Close all) a picture that VLC delivers late is not drawn again; the next load shows pictures again
+        late = (bytes(720 * 576 * 4), 720, 576)
+        player.load("/nas/film.ts", (720, 576))
+        player._on_frame(late)
+        check(player.surface.image is not None, "a picture is shown")
+        player._latest_frame = late
+        player.clear()
+        player._poll_frame()
+        player._on_frame(late)
+        check(player.surface.image is None and player._latest_frame is None, "after clear(): the late picture of VLC is not shown (the preview stays empty)")
+        player.load("/nas/film.ts", (720, 576))
+        player._on_frame(late)
+        check(player.surface.image is not None, "after the next load pictures are shown again")
         # --- VLC reports something: no recovery
         QTimer.pending.clear()
         player.show_at(7000) if player.mp.get_state() == 5 else None
@@ -4014,7 +4072,7 @@ def test_debug_package(tmp, videos):
     first = seg.first_frame
     folder_base = os.path.join(tmp, "debugpkg", "debug")
     # --- the menu entry
-    check(hasattr(win, "mnuDebug") and any(a[0] is win.mnuDebug for a in win.mnuDeploy.called("addAction")), "the entry \"Create debug package\" is in the menu Deploy")
+    check((win.mnuDeploy is None and not hasattr(win, "mnuDebug")) or (hasattr(win, "mnuDebug") and any(a[0] is win.mnuDebug for a in win.mnuDeploy.called("addAction"))), "the entry \"Create debug package\" is in the menu Deploy (public version: no menu, no entry; the key Ctrl+Shift+F1 stays)")
     check("debug/" in open(os.path.join(ROOT, ".gitignore")).read().split(), ".gitignore lists debug/")
     # --- without a segment
     win.current = -1
@@ -4783,7 +4841,23 @@ def test_crop_segment(tmp, videos):
     dlg.set_values(60, 30, 40, 20)
     dlg.HScroll_Change(0)                                           # the window tells the main window
     areas = [(win.fraCrop[i].geometry().x(), win.fraCrop[i].geometry().y(), win.fraCrop[i].geometry().width(), win.fraCrop[i].geometry().height()) for i in range(4)]
-    check(areas == [(10, 20, 400, 31), (10, 304, 400, 16), (10, 20, 22, 300), (399, 20, 11, 300)], f"red bands over the preview, in proportion: {areas}")
+    check(areas == [(10, 57, 400, 23), (10, 270, 400, 12), (10, 57, 22, 225), (399, 57, 11, 225)], f"red bands over the PICTURE (16:9 in the area of 400x300, black bands above and below), in proportion: {areas}")
+    win.player.aspect = "4:3"                                       # a 4:3 picture fills this area: the bands are measured against the whole area
+    win.crop_overlay(dlg.values(), win.segment)
+    areas43 = [(win.fraCrop[i].geometry().x(), win.fraCrop[i].geometry().y(), win.fraCrop[i].geometry().width(), win.fraCrop[i].geometry().height()) for i in range(4)]
+    check(areas43 == [(10, 20, 400, 31), (10, 304, 400, 16), (10, 20, 22, 300), (399, 20, 11, 300)], f"4:3 picture: the bands over the whole area: {areas43}")
+    win.player.aspect = "16:9"
+    win.VLC.setGeometry(0, 0, 800, 450)                             # a 4:3 picture in a 16:9 area: the picture is 600x450 in the middle (black bands of 100 pixels left and right)
+    win.player.aspect = "4:3"
+    check(win.delogo_area() == (100, 0, 600, 450), f"the area of a 4:3 picture in a 16:9 window: {win.delogo_area()}")
+    dlg.set_values(0, 0, 14, 14)                                    # 14 of 720 pixels at the left and right edge: 14/720 of the picture, not of the whole area
+    win.crop_overlay(dlg.values(), win.segment)
+    left, right = win.fraCrop[2].geometry(), win.fraCrop[3].geometry()
+    check((left.x(), left.width()) == (100, round(14 * 600 / 720)) and right.x() + right.width() == 700 and right.width() == round(14 * 600 / 720), f"14 pixels = {left.width()} pixels on the screen, inside the picture: left {left.x()}+{left.width()}, right {right.x()}+{right.width()}")
+    win.VLC.setGeometry(10, 20, 400, 300)
+    win.player.aspect = "16:9"
+    dlg.set_values(60, 30, 40, 20)
+    dlg.HScroll_Change(0)
     check(all(win.fraCrop[i].isVisible() for i in range(4)), "the bands are shown while the window is open")
     check((seg.crop_top, seg.crop_left) == (0, 0), "nothing is taken over before OK")
     dlg.cmdOK_Click()
@@ -5351,7 +5425,7 @@ def test_chapters(tmp, videos):
     b.end -= 5
     win._save()
     text_warning = ("Attention: the segments were changed (deleted, moved, loaded again or given other cut points), so the chapters no longer fit them. "
-                    "The chapters were deleted; use Edit => Chapters to make new ones.")
+                    "The chapters were deleted; use File => Chapters to make new ones.")
     check(not os.path.exists(path) and win.messages[-1] == text_warning and len(win.messages) == n + 1, "other cut points: warning, the file is deleted")
     b.end += 5
     win._save()
@@ -6261,6 +6335,70 @@ def test_multitrack(tmp, videos):
     print("Multitrack: OK (codes, tracks, choice, model, dialog, commands with a real ffmpeg)")
 
 
+def test_phases(tmp, videos):
+    """The estimates of the phases of a save and the bar shared among them (phases.py, no Qt)."""
+    import phases as PH
+    from progress import format_duration
+    plan = PH.PhasePlan([("prepare", 100), ("subs", 10), ("save", 390)])
+    check(plan.total == 500 and plan.percent_at("prepare") == 0 and plan.percent_at("subs") == 20 and plan.percent_at("save") == 22 and plan.percent_at("save", 1) == 100, "the bar is shared by the estimates")
+    steps = [plan.timed("prepare", e) for e in (0, 25, 50, 90)]
+    check([round(s.percent, 1) for s in steps[:3]] == [0.0, 5.0, 10.0] and [s.remaining for s in steps[:3]] == [500, 475, 450] and steps[3].percent < 20 and not steps[3].late, f"timed phase: {steps}")
+    late = [plan.timed("prepare", e) for e in (100, 150, 1000)]
+    check(all(s.late and s.remaining is None for s in late) and late[0].percent < late[1].percent < late[2].percent < 20.0, f"beyond the estimate the bar creeps but never reaches the end of the phase: {[round(s.percent, 2) for s in late]}")
+    d = plan.driven("save", 0.5, 100)
+    check(round(d.percent, 1) == 61.0 and d.remaining == 100 and plan.driven("save", 0.5).remaining == 195, f"driven phase: ffmpeg's remaining time, or what the estimate leaves: {d}")
+    check(PH.step_text("Saving to target output file", d, format_duration) == "Saving to target output file...  61.0 %   remaining 1:40" and PH.step_text("X", late[0], format_duration) == "X...  18.7 %",
+          "the text: percent and remaining time (not when the phase is late)")
+    plan.set("subs", 0)
+    check(plan.total == 490 and plan.percent_at("save") == plan.percent_at("subs"), "a phase without time (no subtitles)")
+    check(PH.PhasePlan([("a", 0)]).percent_at("a", 0.5) == 0.0 and PH.PhasePlan([("a", 0), ("b", 5)]).timed("a", 3).remaining == 5, "empty plan")
+    sizes = [1_000_000_000, 400_000_000]
+    check(round(PH.tracks_seconds(sizes, 10e6, True)) == 21 and round(PH.tracks_seconds(sizes, 10e6, False), 1) == 1.6, "reading the tracks: 100 MB (DVD) or 5 MB per file")
+    check(round(PH.prepare_seconds(sizes, 10e6, True)) == 142 and round(PH.prepare_seconds(sizes, 10e6, False), 1) == 2.6, "preparing: the whole files for the scan of a DVD with subtitles, else the start of the files")
+    check(PH.subtitle_seconds(sizes, 10e6, True) == 10.0 and PH.subtitle_seconds(sizes, 10e6, False) == 140.0, "subtitles: the whole recording, on a DVD the scan has done that")
+    check(PH.saving_seconds(600) == 100 and PH.saving_seconds(600, 12) == 50 and PH.saving_seconds(600, 0) == 100, "writing: the length of the film by the speed of the last save")
+    import readspeed
+    check(readspeed.wait_of([__file__], 1e6) is not None and readspeed.wait_of([__file__], None) is None and readspeed.wait_of(["/nonexistent_x"], 1e6) is None, "wait_of")
+    check(readspeed.speed_of([__file__], measure_fn=lambda p, s: 5e6) == 5e6 and readspeed.speed_of([], measure_fn=lambda p, s: 5e6) is None and readspeed.speed_of([__file__], measure_fn=lambda p, s: None) is None, "speed_of")
+    print("Phases: OK")
+
+
+def test_readspeed(tmp, videos):
+    """The wait before the picture starts when subtitles are saved (ffmpeg reads the whole recording first): measured, estimated, said beforehand, shown in the bar."""
+    import io
+    import readspeed as RS
+    # --- measuring with a fake file and a fake clock: 4 MB in 0.5 s = 8 MB/s; a file that ends early; a drive that is too slow (the time cap); an error
+    class Clock:
+        t = 0.0
+        def __call__(self):
+            return self.t
+    clock = Clock()
+    class Fake(io.BytesIO):
+        def read(self, n=-1):
+            clock.t += 0.5 * n / RS.SAMPLE
+            return super().read(n)
+    speed = RS.measure("x", size=60 * 1024 * 1024, opener=lambda p, m: Fake(bytes(60 * 1024 * 1024)), clock=clock)
+    check(abs(speed - RS.SAMPLE / 0.5) < 1, f"speed: {speed}")
+    clock.t = 0.0
+    class Slow(io.BytesIO):
+        def read(self, n=-1):
+            clock.t += 1.0
+            return super().read(n)
+    got = RS.measure("x", size=60 * 1024 * 1024, opener=lambda p, m: Slow(bytes(60 * 1024 * 1024)), clock=clock)
+    check(got is not None and got <= 2 * RS.CHUNK, f"a slow drive ends the measurement after the time cap: {got}")
+    check(RS.measure("/nonexistent/file.ts") is None and RS.measure("x", size=10, opener=lambda p, m: io.BytesIO(b"")) is None, "no file or no data: None")
+    # --- the estimate
+    sec, total, sp = RS.subtitle_wait(["a", "b", "a"], measure_fn=lambda p, s: 30e6, size_fn=lambda p: {"a": 9e9, "b": 4e9}[p])
+    check((round(sec), total, sp) == (433, 13e9, 30e6), f"estimate: the files once, each counted once: {sec} {total}")
+    check(RS.subtitle_wait([], measure_fn=lambda p, s: 1) is None and RS.subtitle_wait(["a"], measure_fn=lambda p, s: None, size_fn=lambda p: 1) is None, "nothing to read or no speed: None")
+    check([RS.format_wait(s) for s in (5, 40, 100, 433, 7200)] == ["about 10 seconds", "about 40 seconds", "about 2 minutes", "about 7 minutes", "about 2.0 hours"], [RS.format_wait(s) for s in (5, 40, 100, 433, 7200)])
+    text = RS.warning_text(433, 13e9, 30e6)
+    check("13.0 GB" in text and "30 MB/s" in text and "about 7 minutes" in text and "shows how far" in text and text.endswith("starts at once.)"), text)
+    text = RS.dialog_text(433, 13e9, 30e6)
+    check("13.0 GB" in text and "about 7 minutes" in text and "shows how far" in text and "starts at once." in text, text)
+    print("Readspeed: OK")
+
+
 def test_multitrack_window(tmp, videos):
     """The multitrack dialog in the main window: when it opens, Cancel, the job, the batch file (run with bash), the import, the sessions, the old options."""
     import tracks as TR
@@ -6273,8 +6411,8 @@ def test_multitrack_window(tmp, videos):
     from settings import DEFAULT_TOOLTIPS, Settings, default_options
     src = make_multitrack_source(tmp)
     # --- the option
-    check(default_options()["multitrack"] == "off" and "multilanguage" not in default_options() and "subtitle" not in default_options() and dict(OPTION_GROUPS)["Audio/Subtitles"] == ("audio", "multitrack", "aflags")
-          and DEFAULT_TOOLTIPS["multitrack"].startswith("When set to on, a multitrack selection dialog opens after the name of the file has been chosen") and "multilanguage" not in DEFAULT_TOOLTIPS
+    check(default_options()["multitrack"] == "dvd" and "multilanguage" not in default_options() and "subtitle" not in default_options() and dict(OPTION_GROUPS)["Audio/Subtitles"] == ("audio", "multitrack", "aflags")
+          and DEFAULT_TOOLTIPS["multitrack"].startswith("Multitrack selection dialog") and "dvd = only if" in DEFAULT_TOOLTIPS["multitrack"] and "multilanguage" not in DEFAULT_TOOLTIPS
           and validate_options({"multitrack": "on"}) == [] and len(validate_options({"multitrack": "yes"})) == 1, "the option multitrack replaces multilanguage and subtitle")
     win = seek_window(tmp, os.path.dirname(src), ("multi.mkv",), workdir="mtwin", first_fn=first_frame_number)
     work = os.path.join(tmp, "mtwin")
@@ -6314,6 +6452,56 @@ def test_multitrack_window(tmp, videos):
     check(win.track_choice == picked["choice"] and win.tracks_options() == picked["choice"].options(), "the choice is kept for the next time")
     save("again.mp4")
     check(asked[-1][4] == picked["choice"], "the next time the dialog starts with the last choice")
+    # --- the wait before the picture starts (ffmpeg reads the whole recording for the subtitles): measured while the tracks are read, shown in the multitrack dialog (no separate question),
+    #     the bars tell what happens
+    import readspeed
+    real_speed, begin_before, tracks_before, questions, starts, waits = readspeed.speed_of, win.begin_action, win.ask_tracks, [], [], []
+    readspeed.speed_of = lambda paths: 1e3                          # a very slow drive: reading the file takes a long time
+    win.ask = lambda text: (questions.append(text), True)[1]
+    win.ask_tracks = lambda *a, **k: (waits.append(win._subtitle_wait), tracks_before(*a, **k))[1]
+    win.begin_action = lambda *a, **k: (starts.append((k.get("text"), k.get("percent"))), begin_before(*a, **k))[1]
+    n = len(commands)
+    save("slow.mp4")
+    wait = waits[0] if waits else None
+    check(wait is not None and wait[2] == 1e3 and wait[0] == wait[1] / 1e3 > 60 and questions == [] and len(commands) == n + 1, f"a long wait for the subtitles: the dialog gets it, no separate question: {waits} {questions}")
+    check(starts[0][0].startswith("Reading the audio and subtitle tracks") and starts[-1][0].startswith("Reading subtitles...  ") and "remaining" in starts[-1][0] and starts[-1][1] >= 1.0,
+          f"the bar tells what happens: {starts}")
+    readspeed.speed_of = lambda paths: 50e6
+    save("fast.mp4")
+    check(questions == [] and starts[-1][0].startswith("Reading subtitles...  ") and starts[-1][1] >= 1.0, f"a short wait: the same phases: {starts[-1]}")
+    readspeed.speed_of = lambda paths: None                         # the speed cannot be found out: no estimate, the bar as before
+    save("unknown.mp4")
+    check(starts[-1] == ("Preparing job...", 1.0) and win._render is None, f"no speed: no phases: {starts[-1]}")
+    # --- Cancel while the tracks are read: nothing else happens
+    reading, n = win.read_track_info, len(commands)
+
+    def cancelled_read():
+        win._action["cancel"]()
+        return reading()
+    win.read_track_info = cancelled_read
+    n_asked = len(asked)
+    save("read_cancel.mp4")
+    win.read_track_info = reading
+    check(len(commands) == n and len(asked) == n_asked and win._render is None and not win.action_running(), "Cancel while the tracks are read: no dialog, nothing is started, the bar is free")
+    readspeed.speed_of = real_speed
+    win.begin_action, win.ask_tracks = begin_before, tracks_before
+    # --- Cancel while the job is prepared (the command is made in the background, "Preparing job..."): nothing is started, the action is over, no file
+    build_before, n = win.build_save_command, len(commands)
+
+    def cancelled_build(job, work, copy):
+        win._action["cancel"]()
+        return build_before(job, work, copy)
+    win.build_save_command = cancelled_build
+    save("prep_cancel.mp4")
+    win.build_save_command = build_before
+    check(len(commands) == n and win._render is None and not win.action_running() and not os.path.exists(out("prep_cancel.mp4")), "Cancel while the job is prepared: nothing is started, the bar is free again")
+    # --- an error while the job is made is told (and the action ends)
+    def failing_build(job, work, copy):
+        raise NotImplementedError("no way")
+    win.build_save_command = failing_build
+    save("prep_error.mp4")
+    win.build_save_command = build_before
+    check(len(commands) == n and win._render is None and not win.action_running() and win.messages[-1] == "The job cannot be built: no way", f"an error while the job is made: {win.messages[-1]!r}")
     # --- Cancel stops saving (nothing is started, the last choice stays); the button Defaults goes on with the main audio track only
     import tracks_dialog
     kept = win.track_choice
@@ -7054,7 +7242,7 @@ def test_actions_in_bar(tmp, videos):
           "during the job: the window is blocked (a transparent cover, the menu entries disabled), the button Cancel is enabled")
     check(seen["second"] == ["Another action is still running. Wait until it has ended, or cancel it with the red button (Ctrl+C)."] and len(win.dialogs) == 1, f"a second job is refused: {seen['second']}")
     check(win._action is None and win._cover is None and win.cmdCancelButton.called("setEnabled")[-1] == (False,)
-          and all(a.called("setEnabled")[-1] == (True,) for a in actions if a is not win.mnuCancel and a.called("setEnabled")), "afterwards: nothing runs, no cover, the entries are enabled again")
+          and all(a.called("setEnabled")[-1] == (True,) for a in actions if a is not win.mnuCancel and a is not win.mnuUpdate and a.called("setEnabled")), "afterwards: nothing runs, no cover, the entries are enabled again")
     check(win.mnuCancel.called("setEnabled")[-1] == (False,), "(the hidden menu entry mnuCancel keeps its state: it was disabled before)")
     # --- cancel with the button during a search: the job ends, no error, the window is free again
     calls = []
@@ -7084,15 +7272,15 @@ def test_actions_in_bar(tmp, videos):
     edit = win.edit_controls()
     before = {id(w): len(w.called("setEnabled")) for w in edit}
     win.begin_action("Saving", lambda: stopped.append(1), block="edit", text="Preparing job...")
-    check(win._cover is None and win.bars[-1] == (1, "Preparing job...") and win.cmdCancelButton.called("setEnabled")[-1] == (True,), "the save has no cover over the window")
+    check(win._cover is None and win.bars[-1][1].startswith("Preparing job...") and win.cmdCancelButton.called("setEnabled")[-1] == (True,), "the save has no cover over the window")
     check(all(w.called("setEnabled")[-1] == (False,) for w in edit) and len(edit) == len(list(win.cmdCommand)) + 4,
           f"switched off: all {len(list(win.cmdCommand))} middle buttons (remove, move, clear the list, duplicate, ...), set marker A and B, reset the markers, the timeline")
     check(all(win.cmdPos[i].called("setEnabled") == [] or win.cmdPos[i].called("setEnabled")[-1] == (True,) for i in (0, 1, 2, 3, 4, 5, 6, 9, 10))
           and win.Slider1.called("setEnabled") in ([], [(True,)]), "still usable: the slider and the buttons that move through the film and go to the markers")
     allowed = win.ALLOWED_WHILE_SAVING
-    check(set(allowed) == {"mnuExit", "mnuInfo", "mnuMediaInfo", "mnuReadme", "mnuAbout"}, "what stays usable while saving: Exit, Information, Media info and the two entries of the menu Help")
+    check(set(allowed) == {"mnuExit", "mnuInfo", "mnuMediaInfo", "mnuReadme", "mnuAbout", "mnuWebsite", "mnuUpdate"} and (("mnuUpdate" in entries) == (not win.mnuUpdate is None)), "what stays usable while saving: Exit, Information, Media info and the entries of the menu Help")
     check(all(a.called("setEnabled")[-1] == (False,) for n, a in entries.items() if n not in allowed and n != "mnuCancel" and a.called("setEnabled"))
-          and entries["mnuOpen"].called("setEnabled")[-1] == (False,) and all(not entries[n].called("setEnabled") or entries[n].called("setEnabled")[-1] != (False,) for n in allowed),
+          and entries["mnuOpen"].called("setEnabled")[-1] == (False,) and all(not entries[n].called("setEnabled") or entries[n].called("setEnabled")[-1] != (False,) for n in allowed if n in entries and n != "mnuUpdate"),
           "all menu entries are off except Exit, Information, Media info and Help")
     win.messages.clear()
     win.mnuAutoCrop_Click()
@@ -7322,6 +7510,8 @@ def test_dvd_mode(tmp, videos):
     for n in names:
         win.OpenVideo(n)
     check(len(win.segments) == 3 and win.dvd_mode() and not win.messages, f"the three parts are in the list, DVD mode: {win.messages[:2]}")
+    check(all(g.audio_sel == "i:0x80" for g in win.segments),
+          f"VOB files with several sound tracks: the track is chosen by its stream id (the index depends on how far ffprobe looks): {[g.audio_sel for g in win.segments]}")
     seen = []
 
     def ask(track_list, output, file_text, initial, main_audio, dvd=False):
@@ -7330,7 +7520,7 @@ def test_dvd_mode(tmp, videos):
     win.ask_tracks = ask
     out = os.path.join(work, "dvd.mp4")
     win.choose_output = lambda kind=None: out
-    check(win.options.get("multitrack") == "off", "(the option multitrack is off)")
+    check(win.options.get("multitrack") == "dvd", "(the option multitrack has its default dvd)")
     win.save_video()
     saved = win._last_save
     check(saved and saved["dvd_mode"] is True and saved["returncode"] == 0 and saved["frames_expected"] == win_expected(win) and isinstance(saved["frames_written"], int) and saved["command"][0] == "ffmpeg"
@@ -7354,8 +7544,31 @@ def test_dvd_mode(tmp, videos):
           and open(os.path.join(folder, first_end), "rb").read()[-1000:] == open(win.segments[0].path, "rb").read()[-1000:], "the end of part 1 is the last bytes of the file, from a sector border")
     last_saved = json.load(open(os.path.join(folder, "last_save.json")))
     check(isinstance(last_saved.get("subtitle_lists"), list), "last_save.json has the lists of subtitles of the save (empty if none was written)")
-    check(len(seen) == 1 and seen[0][1] is True and [t.stream_id for t in seen[0][0].audio] == ["0x80", "0x81"], f"the dialog opens although multitrack is off, with the ids shown: {[t.stream_id for t in seen[0][0].audio]}")
+    check(len(seen) == 1 and seen[0][1] is True and [t.stream_id for t in seen[0][0].audio] == ["0x80", "0x81"], f"the dialog opens in DVD mode (multitrack = dvd), with the ids shown: {[t.stream_id for t in seen[0][0].audio]}")
     check(win.track_choice.audio == [("0x81", "eng"), ("0x80", "deu")], f"the choice is kept by ids: {win.track_choice}")
+    # --- the option multitrack in DVD mode: on = dialog, dvd = dialog, off = no dialog (the Defaults: the first sound track by its id, no subtitles)
+    import tracks_dialog as TD
+    asked = []
+    win.ask_tracks = lambda *a, **k: (asked.append(k.get("dvd", a[5] if len(a) > 5 else None)), TD.DEFAULTS)[1]
+    for mode, dialog_expected in (("on", 1), ("dvd", 1)):
+        asked.clear()
+        win.settings.set_option("multitrack", mode)
+        ok = win.pick_tracks(os.path.join(work, "x.mp4"))
+        check(ok and len(asked) == dialog_expected and win.track_choice.audio == [("0x80", "")] and not win.track_choice.subtitles and win.tracks_options() != {},
+              f"DVD mode, multitrack={mode}: dialog {len(asked)}x (expected {dialog_expected}), the Defaults are {win.track_choice}")
+    # off: nothing is read and no dialog; no track choice, so every segment keeps its own audio track (acodec_in of the profile)
+    asked.clear()
+    win.settings.set_option("multitrack", "off")
+    reads = []
+    real_read = win.read_track_info
+    win.read_track_info = lambda *a, **k: (reads.append(1), real_read(*a, **k))[1]
+    ok = win.pick_tracks(os.path.join(work, "x.mp4"))
+    started = []
+    win.pick_tracks_async(os.path.join(work, "x.mp4"), started.append)
+    win.read_track_info = real_read
+    check(ok and not asked and not reads and started == [True] and win.track_choice is None and win._dvd_job and win.tracks_options() == {},
+          f"DVD mode, multitrack=off: no reading of tracks, no dialog, no track choice (the segment's own audio_sel is used): reads={reads} choice={win.track_choice}")
+    win.settings.set_option("multitrack", "dvd")
     streams = streams_of(out)[1] if os.path.exists(out) else []
     check(streams[1:3] == [("a", "aac", "eng"), ("a", "aac", "deu")], f"the file has the two sound tracks with their codes: {streams}")
     dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", out], capture_output=True, text=True).stdout or 0)
@@ -7376,6 +7589,58 @@ def test_dvd_mode(tmp, videos):
     graph = cmd[cmd.index("-filter_complex") + 1]
     check("[0:i:0x81]" in graph and "[1:i:0x81]" in graph and "[1:i:0x80]" in graph and ":a:" not in graph and "concat=n=2:v=1:a=2" in graph,
           f"the filter graph takes the sound tracks by id from every input and joins them with the concat filter: {graph[:150]}")
+    # VOB files of DIFFERENT title sets in one job are not DVD mode, but need -reinit_filter 0 as well (the graph was built anew at the colour change after two parts, the sound started again)
+    other_sets = dataclasses.replace(job, options=dict(job.options, audio_tracks=""), segments=[dataclasses.replace(job.segments[0], path="/x/VIDEO_TS/VTS_06_1.VOB"), dataclasses.replace(job.segments[0], path="/x/VIDEO_TS/VTS_05_1.VOB")])
+    cmd_sets = ffmpeg_cmd.build_command(other_sets)
+    check(cmd_sets.count("-i") == 2 and cmd_sets.count("-reinit_filter") == 2 and "concat=n=2" in cmd_sets[cmd_sets.index("-filter_complex") + 1]
+          and "-copyts" not in cmd_sets and "setpts=N" in cmd_sets[cmd_sets.index("-filter_complex") + 1],
+          f"two title sets in one job: no DVD mode, but cut by counting like DVD mode (no -copyts, setpts=N) and -reinit_filter 0 for every input: {cmd_sets.count('-reinit_filter')}")
+    # a VOB file whose sound starts late (VTS_08_1: 0 channels, duration 0.04 s): quick_probe looks further into the file, once; a file that is fine is probed once
+    import mediamaker as MM
+    import mediaprobe as MP
+    calls = []
+
+    def fake_probe(path, exact_frames=True, probe_args=()):
+        calls.append(probe_args)
+        bad = probe_args != dvd.PROBE_ARGS_LONG and "VTS_08" in path
+        return MP.MediaInfo(path=path, format_name="mpeg", duration=0.04 if bad else 503.4, size=1, bitrate=1, video=None,
+                            audio=[MP.AudioInfo(index=3, codec="ac3", channels=0 if bad else 6, sample_rate=0 if bad else 48000, bitrate=0 if bad else 448000)], warnings=[])
+    real_full = MM.full_probe
+    MM.full_probe = fake_probe
+    try:
+        fixed = MM.quick_probe("/x/VIDEO_TS/VTS_08_1.VOB")
+        ok_calls = list(calls)
+        calls.clear()
+        MM.quick_probe("/x/VIDEO_TS/VTS_06_1.VOB")
+        MM.quick_probe("/x/other.ts")
+    finally:
+        MM.full_probe = real_full
+    check(ok_calls == [(), dvd.PROBE_ARGS, dvd.PROBE_ARGS_LONG] and fixed.audio[0].sample_rate == 48000 and calls == [(), ()],
+          f"VOB with a late sound: probed again with the long look and, if the sound is still not found, the longer one; files that are fine, and other files, once: {ok_calls} {calls}")
+    # VTS_08_1: the video rate worked out from a container duration of 0.04 s (104 Mbit/s) is worked out again from the size and the exact number of frames; a normal file is left alone
+    from types import SimpleNamespace
+    vob_dir = os.path.join(tmp, "ratevob")
+    os.makedirs(vob_dir, exist_ok=True)
+    big = os.path.join(vob_dir, "VTS_08_1.VOB")
+    with open(big, "wb") as f:
+        f.truncate(549650432)
+    wrong = SimpleNamespace(path=big, vbitrate_kbit=104433, abitrate_kbit=448, total_frames=12584, first_frame=0, fps=Fraction(25))
+    fine = SimpleNamespace(path=big, vbitrate_kbit=5800, abitrate_kbit=1536, total_frames=12584, first_frame=0, fps=Fraction(25))
+    other = SimpleNamespace(path=os.path.join(vob_dir, "x.ts"), vbitrate_kbit=104433, abitrate_kbit=0, total_frames=12584, first_frame=0, fps=Fraction(25))
+    win._fix_vob_rates(wrong)
+    win._fix_vob_rates(fine)
+    win._fix_vob_rates(other)
+    check(7800 < wrong.vbitrate_kbit < 7900 and fine.vbitrate_kbit == 5800 and other.vbitrate_kbit == 104433,
+          f"video rate of a VOB file with a wrong container duration is worked out again from size and frames: {wrong.vbitrate_kbit} (expected about 7873), others unchanged: {fine.vbitrate_kbit} {other.vbitrate_kbit}")
+    # acodec_in: pcm also means pcm_dvd (the sound of a DVD), the other names must be the same
+    import re
+    from mediamaker import codec_matches
+    from profiles import DEFAULT_PROFILES
+    check(codec_matches("pcm_dvd", "pcm_dvd") and codec_matches("pcm_dvd", "pcm") and codec_matches("pcm_s16le", "pcm") and codec_matches("ac3", "ac3")
+          and not codec_matches("ac3", "pcm") and not codec_matches("pcm_dvd", "ac3") and not codec_matches("eac3", "ac3") and not codec_matches("", "pcm") and not codec_matches("ac3", ""),
+          "codec_matches: acodec_in=pcm also finds pcm_dvd")
+    check({n: p["acodec_in"] for n, p in ((n, dict(re.findall(r'(\w+)="([^"]*)"', v))) for n, v in DEFAULT_PROFILES.items()) if n.startswith("DVD_")}
+          == {"DVD_PAL_AC3": "ac3", "DVD_PAL_PCM": "pcm_dvd", "DVD_NTSC_AC3": "ac3", "DVD_NTSC_PCM": "pcm_dvd"}, "the four DVD profiles: PAL and NTSC, each for AC3 and for PCM")
     # --- Cancel stops saving
     asked, before = [], win.track_choice
     win.ask_tracks = lambda *a, **k: (asked.append(1), None)[1]
@@ -7512,7 +7777,11 @@ def test_dvd_mode(tmp, videos):
     win2.OpenVideo(other)
     called = []
     win2.ask_tracks = lambda *a, **k: (called.append(1), None)[1]
-    check(not win2.dvd_mode() and win2.pick_tracks(os.path.join(work, "x.mp4")) and called == [], "two title sets: not a DVD structure, no dialog (multitrack is off)")
+    check(not win2.dvd_mode() and win2.pick_tracks(os.path.join(work, "x.mp4")) and called == [], "two title sets: not a DVD structure, no dialog (multitrack = dvd)")
+    win2.settings.set_option("multitrack", "on")
+    win2.pick_tracks(os.path.join(work, "x.mp4"))
+    check(called == [1], "multitrack = on: the dialog also opens when it is not DVD mode")
+    win2.settings.set_option("multitrack", "dvd")
     from runner import RunResult as _RR
     got_cmds, got_kw = [], []
     def _fake_render(command, total, on_progress, cwd=None, cancel=None, **kw):
@@ -7522,8 +7791,8 @@ def test_dvd_mode(tmp, videos):
     win2._render_fn = _fake_render
     win2.choose_output = lambda kind=None: os.path.join(tmp, "dvdwin2", "plain.mp4")
     win2.save_video()
-    check(got_cmds and "-loglevel" not in got_cmds[0] and "-reinit_filter" not in got_cmds[0] and "-itsoffset" not in got_cmds[0] and not any("setpts=N" in x for x in got_cmds[0]) and "-copyts" in got_cmds[0]
-          and got_kw == [{}] and win2._last_save is None, f"a save that is not in DVD mode (two title sets): no -loglevel, no -reinit_filter, no counted times, -copyts as before, no frame progress, nothing recorded: {got_kw}")
+    check(got_cmds and "-loglevel" not in got_cmds[0] and "-reinit_filter" in got_cmds[0] and "-itsoffset" not in got_cmds[0] and any("setpts=N" in x for x in got_cmds[0]) and "-copyts" not in got_cmds[0]
+          and got_kw == [{}] and win2._last_save is None, f"a save that is not in DVD mode (two title sets): no -loglevel, but cut by counting as in DVD mode (setpts=N, no -copyts, -reinit_filter 0: the time stamps of VOB files jump), no frame progress, nothing recorded: {got_kw}")
     # --- real DVD data (a piece of a DVD with five subtitle tracks, only if the file is there)
     dvd_piece = os.path.join(videos, "VTS_02_1.VOB")
     if os.path.exists(dvd_piece):
@@ -7602,8 +7871,25 @@ def test_help_menu(tmp, videos):
     win = make_window(work, thumb_fn=quick_thumbs, fresh=True)
     win.showEvent(None)
     bar_menus = [c[0] for c in win.menuBar().called("addMenu")]
-    check(bar_menus[-3:] == ["&File", "&Edit", "&Deploy", "&Help"][-3:] and bar_menus[-1] == "&Help", f"Help is the last menu: {bar_menus}")
-    check([a.text_ for a in win.mnuHelp.actions_] == ["&Readme", "&About MediaMaker"] and win.mnuReadme.called("setShortcut")[-1][0]._args == ("F1",), "Readme (F1) and About")
+    expected_bar = ["&File", "&Edit", "&Config"] + (["&Deploy"] if mediamaker.is_dev() else []) + ["&Help"]
+    check(bar_menus[-len(expected_bar):] == expected_bar and bar_menus[-1] == "&Help", f"the menus: File, Edit, Config, (Deploy only in the development version), Help: {bar_menus}")
+    # the entries of the menus (order and separators; the QActions of the form are moved, so shortcuts and handlers stay)
+    def entries(menu):
+        names = {id(getattr(win, a)): a for a in dir(win) if a.startswith("mnu") and not a.startswith(("mnuFile", "mnuEdit", "mnuConfig", "mnuDeploy", "mnuHelp"))
+                 and a not in ("mnuProfileList",)}
+        out = []
+        for name, args in menu.calls:
+            if name == "addSeparator":
+                out.append("-")
+            elif name in ("addAction", "addMenu") and not isinstance(args[0], str):
+                out.append(names.get(id(args[0]), "?") if name == "addAction" else "mnuLoadProfile")
+        return out
+    check(entries(win.mnuFile) == ["mnuOpen", "mnuClose", "mnuDelete", "-", "mnuInfo", "mnuChapters", "-", "mnuSaveMP4", "mnuSaveAVI", "mnuCancel", "-", "mnuBatch", "mnuImport", "-",
+                                    "mnuBackupSession", "mnuRestoreSession", "mnuDeleteSession", "-", "mnuExit"], f"menu File: {entries(win.mnuFile)}")
+    check(entries(win.mnuEdit) == ["mnuReuse", "mnuAutoCrop", "-", "mnuMediaInfo", "mnuCutPoints", "mnuDeDup", "-", "mnuNext", "mnuEnd"], f"menu Edit (only what works on the selected segment): {entries(win.mnuEdit)}")
+    check(entries(win.mnuConfig) == ["mnuProfile", "mnuLoadProfile", "mnuSaveProfile", "-", "mnuCopyMode", "mnuCalcVideo", "mnuCalcAudio", "-", "mnuOptions"], f"menu Config: {entries(win.mnuConfig)}")
+    check(not hasattr(win.mnuDeploy, "calls") or "mnuSetup" not in str(entries(win.mnuDeploy)), "Deploy: no Edit setup values, no Create default ini")
+    check([a.text_ for a in win.mnuHelp.actions_][:2] == ["&Readme", "&About MediaMaker"] and "&Website" in [a.text_ for a in win.mnuHelp.actions_] and win.mnuReadme.called("setShortcut")[-1][0]._args == ("F1",), "Readme (F1) and About")
     # --- Readme: README.md of the program as formatted text
     W.QDialog.exec_result, W.QDialog.on_exec = 1, None
     before = len(W.QTextBrowser.instances)
@@ -7646,6 +7932,51 @@ def test_help_menu(tmp, videos):
         here = buildinfo.commit_info()
         check(made and made[-1] == last_job + 1 and lines[made[-1]].startswith(f"# Made by MediaMaker {mediamaker.VERSION}, commit ") and (here["short"] in lines[made[-1]] if here["hash"] else "unknown" in lines[made[-1]])
               and len(made) == len([l for l in lines if l.startswith("# J=")]), f"batch file, {'copy mode' if copy_mode else 'ordinary job'} (no DVD): every job has the commit line right after # J=: {lines[made[-1]][:70] if made else made}")
+    # --- Help > Website and Help > Update...
+    import updatecheck
+    check(hasattr(win, "mnuWebsite") and (mediamaker.is_dev() == (win.mnuUpdate is None)), "Help has Website; Update... only in a release version or candidate (not in -dev)")
+    opened = []
+    real_open = mediamaker.QtGui.QDesktopServices.openUrl
+    mediamaker.QtGui.QDesktopServices.openUrl = staticmethod(lambda url: opened.append(url.toString()) or True)
+    try:
+        win.mnuWebsite_Click()
+        check(opened == ["https://github.com/THN1/mediamaker"], f"Website opens the project page: {opened}")
+        rel = lambda tag, pre=False, apps=("x.AppImage",), draft=False: {"tag_name": tag, "prerelease": pre, "draft": draft, "html_url": f"https://github.com/THN1/mediamaker/releases/tag/{tag}",
+                                                                         "assets": [{"name": n} for n in apps]}
+        releases = [rel("v1.1-rc2", True), rel("v1.1-rc1", True), rel("v1.0"), rel("v1.2", False, ("src.zip",)), rel("v1.3", draft=True), {"junk": 1}]
+        nr = lambda cur, rs=releases: updatecheck.newer_release(cur, lambda: rs)
+        keys = [updatecheck.version_key(x) for x in ("1.0", "1.1-rc1", "1.1-rc2", "1.1", "1.1.0", "1.2-rc1", "v1.2")]
+        check(keys[:4] == sorted(keys[:4]) and keys[3] == keys[4] and keys[5] > keys[3] and keys[6] > keys[5] and updatecheck.version_key("zzz") is None, f"order of versions: {keys}")
+        check(nr("1.0") is None, "release 1.0: pre-releases are not offered, no AppImage in 1.2, drafts are ignored")
+        check(nr("1.1-rc1")["version"] == "1.1-rc2", f"candidate 1: candidate 2 is offered: {nr('1.1-rc1')}")
+        check(nr("1.1-rc2") is None and nr("1.1-dev") is None and nr("weird") is None, "candidate 2 is current; a -dev version and a strange version get nothing")
+        more = [rel("v1.1")] + releases
+        check(nr("1.1-rc2", more)["version"] == "1.1" and nr("1.0", more)["version"] == "1.1" and nr("1.1", more) is None, "the final 1.1 is newer than 1.1-rc2 and 1.0")
+        check(updatecheck.newer_release("1.0", lambda: (_ for _ in ()).throw(OSError("no network"))) is None and updatecheck.newer_release("1.0", lambda: None) is None, "failure: None, no exception")
+        # the menu entry: off until the worker has found something
+        mediamaker.is_dev = lambda version=None: False
+        try:
+            win.setup_help_menu()
+        finally:
+            mediamaker.is_dev = lambda version=None: (version or mediamaker.VERSION).endswith("-dev")
+        check(win.mnuUpdate is not None and win.mnuUpdate.called("setEnabled")[-1] == (False,), "Update... starts switched off")
+        mediamaker.VERSION, saved_version = "1.1-rc1", mediamaker.VERSION
+        try:
+            win.start_update_check(lambda: releases)
+            win._update_worker.wait(5000)
+            QtWidgets.QApplication.processEvents()
+        finally:
+            mediamaker.VERSION = saved_version
+        check(win.update_release and win.update_release["version"] == "1.1-rc2" and win.mnuUpdate.called("setEnabled")[-1] == (True,) and "1.1-rc2" in win.mnuUpdate.called("setText")[-1][0],
+              f"Update... is switched on with the version: {win.update_release}")
+        opened.clear()
+        win.mnuUpdate_Click()
+        check(opened == ["https://github.com/THN1/mediamaker/releases/tag/v1.1-rc2"], f"Update... opens the page of the release: {opened}")
+    finally:
+        mediamaker.QtGui.QDesktopServices.openUrl = real_open
+    # --- the About window: commit number and date also from the file COMMIT (an AppImage)
+    shown_plain = buildinfo.one_line(buildinfo.commit_info(plain))
+    check("0db2bc3" in shown_plain and "2026-11-13 16:40" in shown_plain, f"About text of an AppImage (file COMMIT): {shown_plain}")
     print("Help menu: OK (commit from git / COMMIT / unknown, Readme, About, copy, versions.txt, batch file)")
 
 
@@ -8114,7 +8445,7 @@ def test_cancel_button(tmp, videos):
     tree = ast.parse(open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mediamaker.py"), encoding="utf-8").read())
     users = sorted({fn.name for cls in ast.walk(tree) if isinstance(cls, ast.ClassDef) for fn in cls.body if isinstance(fn, ast.FunctionDef) for node in ast.walk(fn)
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "bar" and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"})
-    check(users == ["action_fraction", "action_note", "begin_action", "end_action", "render_progress"], f"bar() is called by the functions of the action only: {users}")
+    check(users == ["action_fraction", "action_note", "begin_action", "end_action", "job_phase", "render_progress", "save_prepared", "timed_tick"], f"bar() is called by the functions of the action only: {users}")
     check("wait_dialog" not in source_of("mediamaker.py") and "class WaitDialog" not in source_of("dialogs.py"), "the blue wait window is gone")
     print("Cancel button: OK (place, icon, tooltip, shortcut, menu entry, cancel)")
 
@@ -8131,6 +8462,9 @@ def test_public_version(tmp, videos):
         os.environ["XDG_CONFIG_HOME"] = cfg
         version.VERSION = "1.0-dev"
         check(version.ini_path() == os.path.join(version.HERE, "MediaMaker.ini") and not os.path.exists(cfg), "development version: MediaMaker.ini next to the program, no folder made")
+        check(version.files_dir(frozen=True) == os.path.join(cfg, "MediaMaker") and version.files_dir(writable=False) == os.path.join(cfg, "MediaMaker"),
+              "development version as an AppImage (frozen) or in a folder that cannot be written to: the configuration folder")
+        check(version.files_dir(frozen=False, writable=True) == version.HERE, "development version from the source: next to the program")
         version.VERSION = "1.0"
         check(version.ini_path() == os.path.join(cfg, "MediaMaker", "MediaMaker.ini") and os.path.isdir(os.path.join(cfg, "MediaMaker")), "public version: ~/.config/MediaMaker/MediaMaker.ini (made)")
         check(version.debug_log_path() == os.path.join(cfg, "MediaMaker", "mediamaker_debug.log"), "the debug log is in the same folder")
@@ -8155,13 +8489,13 @@ def test_public_version(tmp, videos):
         mediamaker.is_dev = saved_is_dev
     key = win.actDebugKey
     check(key.called("setShortcut")[-1][0].toString() == "Ctrl+Shift+F1" and any(a[0] is key for a in win.called("addAction")), "the key Ctrl+Shift+F1 is an action of the window")
-    check(not win.mnuDeploy.menuAction().called("setVisible"), "development version: the menu Deploy stays visible")
+    check(win.mnuDeploy is not None and [a[0] for a in win.mnuDeploy.called("addAction")] == [win.mnuDebug], "development version: the menu Deploy has the one entry Create debug package")
     mediamaker.is_dev = lambda *a: False
     try:
         pub = seek_window(tmp, videos, ("sample2.ts",), workdir="public_pub")
     finally:
         mediamaker.is_dev = saved_is_dev
-    check(pub.mnuDeploy.menuAction().called("setVisible")[-1] == (False,), "public version: the menu Deploy is hidden")
+    check(pub.mnuDeploy is None, "public version: there is no menu Deploy")
     check(pub.actDebugKey.called("setShortcut")[-1][0].toString() == "Ctrl+Shift+F1", "public version: the key is there")
     # --- the warning comes first; "No" makes nothing
     asked = []
@@ -8179,7 +8513,7 @@ def test_first_profile(tmp, videos):
     from profiles import DEFAULT_PROFILES
     example = open(os.path.join(ROOT, "MediaMaker.example.ini"), encoding="utf-8").read().replace("\r\n", "\n").split("[profiles]\n", 1)[1].split("\n[", 1)[0]
     listed = dict(l.split("=", 1) for l in example.split("\n") if "=" in l and not l.startswith(";"))
-    check(DEFAULT_PROFILES == listed and len(listed) == 11, f"DEFAULT_PROFILES are the profiles of MediaMaker.example.ini: {len(DEFAULT_PROFILES)} / {len(listed)}")
+    check(DEFAULT_PROFILES == listed and len(listed) == 13, f"DEFAULT_PROFILES are the profiles of MediaMaker.example.ini: {len(DEFAULT_PROFILES)} / {len(listed)}")
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="firstprofile")
     win.settings.seed_default_profiles()
     win.settings.set_profile({})
@@ -8214,7 +8548,7 @@ def test_first_profile(tmp, videos):
     for name in list(win.settings.profiles):
         win.settings.delete("profiles", name)
     check(not win.settings.profiles and not win.has_profile(), "the INI file has no profile at all")
-    check(win.ask_first_profile() and win.has_profile() and win.profile["scale"] == "720:404" and len(win.settings.profiles) == 11, "no profiles at all: the 11 examples are put in and the choice starts at SD (the default)")
+    check(win.ask_first_profile() and win.has_profile() and win.profile["scale"] == "720:404" and len(win.settings.profiles) == 13, "no profiles at all: the 13 examples are put in and the choice starts at SD (the default)")
     win.settings.set_profile({})
     win.settings.delete("settings", "profile")                           # (no key profile= at all)
     check(not win.has_profile() and win.ask_first_profile() and win.has_profile(), "no key profile= at all: the same")
@@ -8341,6 +8675,110 @@ def test_fit_window(tmp, videos):
     check(big.size_ == (1500, 900) and big.minimum == (1366, 600), f"larger: unchanged: {big.size_}")
 
 
+def test_markdown_no_raw_tags(tmp, videos):
+    """README.md and CHANGELOG.md are shown by Qt (Help => Readme, links in it) and by GitHub: a text like "<name>" outside of code is taken for an HTML tag and swallows the
+    text after it (the lines of the CHANGELOG below it showed only their code parts). So every <...> must stand in code."""
+    import re
+    root = os.path.dirname(HERE)
+    for name in ("README.md", "CHANGELOG.md"):
+        fence, bad = False, []
+        with open(os.path.join(root, name), encoding="utf-8") as f:
+            for number, line in enumerate(f.read().split("\n"), 1):
+                if line.lstrip().startswith("```"):
+                    fence = not fence
+                elif not fence:
+                    bad += [f"{number}: {m}" for m in re.findall(r"<[A-Za-z/!?][^<>]*>", re.sub(r"`[^`]*`", "", line))]
+        check(not bad, f"{name}: text in <...> outside of code (write it in `backticks`): {bad[:5]}")
+        with open(os.path.join(root, name), encoding="utf-8") as f:                 # (a sign like an arrow or "..." as one character comes from another font in Qt: the line gets higher, as seen in the Readme window)
+            odd = [f"{n}: {ch}" for n, line in enumerate(f.read().split("\n"), 1) for ch in sorted(set(line)) if ord(ch) > 127]
+        check(not odd, f"{name}: only ASCII (other signs make the lines of the Readme window uneven): {odd[:5]}")
+
+
+def test_decoder_problem(tmp, videos):
+    """ffmpeg without a decoder of its own for H.264 (openSUSE without Packman: only libopenh264): the program says so when the file is opened, with the way out."""
+    import decoders
+    listing = (b"Decoders:\n V..... = Video\n A..... = Audio\n ------\n V....D mpeg2video           MPEG-2 video\n V....D libopenh264          Cisco OpenH264 H.264 / AVC\n"
+               b" A....D aac                 AAC (Advanced Audio Coding)\n")
+    class Result:
+        stdout = listing
+    decoders._cache.clear()
+    names = decoders.decoder_names("fake-ffmpeg", run=lambda *a, **k: Result)
+    check(names == {"mpeg2video", "libopenh264", "aac"}, f"decoder names read from the list: {names}")
+    suse = os.path.join(tmp, "os-release-suse")
+    with open(suse, "w") as f:
+        f.write('ID="opensuse-leap"\nID_LIKE="suse opensuse"\n')
+    text = decoders.decoder_problem("h264", names, suse)
+    check(text and "libopenh264" in text and "opi codecs" in text and "H.264" in text, f"h264 without decoder: text with the way out: {text}")
+    check(decoders.decoder_problem("mpeg2video", names, suse) is None, "mpeg2video has a decoder: no message")
+    check(decoders.decoder_problem("h264", names | {"h264"}, suse) is None, "h264 decoder there: no message")
+    check(decoders.decoder_problem("h264", None, suse) is None and decoders.decoder_problem("vp9", names, suse) is None, "unknown list / other codec: no message")
+    check("hevc" not in names and "H.265" in decoders.decoder_problem("hevc", names, suse), "hevc is checked as well")
+    import mediamaker
+    real = decoders.decoder_problem
+    try:
+        decoders.decoder_problem = lambda codec: "no decoder" if codec == "h264" else None
+        win = make_window(tmp)
+        win.warn_decoder("h264")
+        win.warn_decoder("h264")
+        win.warn_decoder("mpeg2video")
+        check(win.messages == ["no decoder"], f"said once, and only for the codec with the problem: {win.messages}")
+    finally:
+        decoders.decoder_problem = real
+        decoders._cache.clear()
+
+
+def test_stderr_filter_wanted(tmp, videos):
+    """The filter (pipe on the error output) swallows the message of a fatal Python error: off with NO_FILTER and in the debug mode."""
+    import mediamaker
+    check(mediamaker.stderr_filter_wanted({}) is True, "normal start: filter on")
+    check(mediamaker.stderr_filter_wanted({"MEDIAMAKER_NO_FILTER": "1"}) is False, "NO_FILTER: off")
+    check(mediamaker.stderr_filter_wanted({"MEDIAMAKER_DEBUG": "1"}) is False, "debug mode: off, a crash message is visible")
+
+
+def test_protect_none_refcount(tmp, videos):
+    """The count of None falls with PySide6 (Python < 3.12) until Python aborts: the program raises it; checked on an ordinary object here, None itself is left alone."""
+    import mediamaker
+    obj = object()
+    before = sys.getrefcount(obj)
+    done = mediamaker.protect_none_refcount(obj, bump=1000, version_info=(3, 10))
+    after = sys.getrefcount(obj)
+    check(done is True and after - before == 1000, f"the count was raised by 1000: {before} -> {after}")
+    import ctypes
+    ctypes.c_ssize_t.from_address(id(obj)).value -= 1000                # leave the object as it was
+    check(sys.getrefcount(obj) == before, "(test) count restored")
+    check(mediamaker.protect_none_refcount(obj, bump=1000, version_info=(3, 12)) is False and sys.getrefcount(obj) == before, "from Python 3.12 None is immortal: nothing done")
+
+
+def test_instance_lock(tmp, videos):
+    """Only one MediaMaker per configuration folder (app.PrevInstance): a second one is refused; the lock goes with the program (also kill -9), other folders are independent."""
+    import subprocess, time
+    from instancelock import InstanceLock
+    path = os.path.join(tmp, "lock_test", "MediaMaker.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    first, second = InstanceLock(path), InstanceLock(path)
+    check(first.acquire() is True, "the first instance gets the lock")
+    check(second.acquire() is False, "a second instance with the same folder is refused")
+    check(second.holder() == os.getpid(), f"the lock file names the running process: {second.holder()}")
+    check(InstanceLock(os.path.join(tmp, "lock_test", "other.lock")).acquire() is True, "another folder (another configuration): no conflict")
+    first.release()
+    third = InstanceLock(path)
+    check(third.acquire() is True, "after release the next one gets it")
+    third.release()
+    # a program that is killed (no clean-up): the lock is gone
+    child = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.path.insert(0, %r); from instancelock import InstanceLock; l = InstanceLock(%r); print(l.acquire(), flush=True); time.sleep(60)"
+                              % (os.path.dirname(os.path.abspath(__import__('mediamaker').__file__)), path)], stdout=subprocess.PIPE, text=True)
+    try:
+        check(child.stdout.readline().strip() == "True" and InstanceLock(path).acquire() is False, "a running program in another process holds the lock")
+    finally:
+        child.kill()
+        child.wait()
+    time.sleep(0.2)
+    after = InstanceLock(path)
+    check(after.acquire() is True, "after kill -9 of the holder the lock is free (no stale lock)")
+    after.release()
+    check(InstanceLock(os.path.join(tmp, "no_such_folder", "x.lock")).acquire() is True, "a lock file that cannot be created does not block the program")
+
+
 def test_restore_library_path(tmp, videos):
     """AppImage: the programs we start get the original library path, not the one of the bundle."""
     import mediamaker
@@ -8353,6 +8791,13 @@ def test_restore_library_path(tmp, videos):
     env = {"LD_LIBRARY_PATH": "/x"}
     mediamaker.restore_library_path(env, frozen=False)
     check(env == {"LD_LIBRARY_PATH": "/x"}, f"not frozen: unchanged: {env}")
+    # the other variables that point into the bundle (xdg-open starts a Qt program of the system: "Cannot mix incompatible Qt library")
+    import external
+    env = {"QT_PLUGIN_PATH": "/tmp/.mount_x/usr/bin/mediamaker/_internal/PySide6/Qt/plugins:/usr/lib/qt6/plugins", "QML2_IMPORT_PATH": "/tmp/.mount_x/qml", "XDG_DATA_DIRS": "/tmp/.mount_x/share:/usr/share",
+           "HOME": "/home/u", "NOTE": "see /tmp/.mount_x here"}
+    clean = external.clean_environment(env, "/tmp/.mount_x")
+    check(clean == {"QT_PLUGIN_PATH": "/usr/lib/qt6/plugins", "XDG_DATA_DIRS": "/usr/share", "HOME": "/home/u", "NOTE": "see /tmp/.mount_x here"}, f"bundle parts removed from path variables: {clean}")
+    check(external.clean_environment(env, "") == env and env["QML2_IMPORT_PATH"] == "/tmp/.mount_x/qml", "no bundle (not in the AppImage): unchanged; the original is never changed")
 
 
 def test_leave(tmp, videos):
@@ -8427,6 +8872,58 @@ def test_dialog_scale(tmp, videos):
     print("Dialog size: OK (profile and options dialogs follow UI_SCALE: font, fields, tabs)")
 
 
+def test_dialog_scale_more(tmp, videos):
+    """All other dialogs and message boxes follow the main window too (font, fixed sizes); 100 % as before."""
+    import dialogs
+    from types import SimpleNamespace
+    from PySide6 import QtWidgets as W
+    from PySide6.QtWidgets import QDialog, QInputDialog
+    QDialog.exec_result = 1
+    QDialog.on_exec = None
+    b = W.QMessageBox.StandardButton
+    W.QMessageBox.shown.clear()
+    W.QMessageBox.answer = "Yes"
+    dialogs.message(None, "warning", "plain")
+    check(W.QMessageBox.shown == ["plain"], "100 %: the static message box as before")
+    check(dialogs.message(None, "question", "q", b.Yes | b.No) == b.Yes, "100 %: the answer of the question")
+    probe = QDialog(None)
+    font = probe.font()
+    font.setPointSizeF(10.0)
+    window = SimpleNamespace(UI_SCALE=125, centralWidget=lambda: SimpleNamespace(font=lambda: font))
+    seen = []
+    old_on_exec = W.QMessageBox.on_exec
+    W.QMessageBox.on_exec = lambda box: seen.append(box)
+    try:
+        for kind in ("warning", "information", "question"):
+            dialogs.message(window, kind, f"big {kind}", b.Yes | b.No)
+    finally:
+        W.QMessageBox.on_exec = old_on_exec
+    check(W.QMessageBox.shown[-3:] == ["big warning", "big information", "big question"], f"125 %: all three kinds are shown as a box: {W.QMessageBox.shown[-3:]}")
+    check(all(box.called("setFont") and box.called("setFont")[0][0] is font for box in seen), "125 %: the message boxes have the font of the main window")
+    html = '<span style="font-size:22pt;">a</span><span style="font-size:9pt;">b</span>'
+    check(dialogs.scale_html_pt(html, 1) == html, "rich text sizes: unchanged at 100 %")
+    check(dialogs.scale_html_pt(html, 1.25) == '<span style="font-size:27.5pt;">a</span><span style="font-size:11.2pt;">b</span>', f"rich text sizes at 125 %: {dialogs.scale_html_pt(html, 1.25)}")
+    boxes = []
+    old_exec = QInputDialog.exec_result if hasattr(QInputDialog, "exec_result") else None
+    QDialog.on_exec = lambda d: boxes.append(d)
+    try:
+        dialogs.ask_text_box(None, "t", "p", "x")
+        plain = boxes[-1]
+        dialogs.ask_text_box(window, "t", "p", "x")
+        big = boxes[-1]
+    finally:
+        QDialog.on_exec = None
+    check(plain.called("setFixedWidth")[-1] == (dialogs.INPUT_BOX_WIDTH,) and not plain.called("setFont"), "100 %: the input box as before")
+    check(big.called("setFixedWidth")[-1] == (round(dialogs.INPUT_BOX_WIDTH * 1.25),) and big.called("setFont")[0][0] is font, "125 %: the input box is wider and has the font of the main window")
+    # VB6 forms: crop dialog at 125 % is 1.25 times as big, at 100 % not touched
+    import crop_dialog
+    small = crop_dialog.frmCrop(None, 720, 576, 1)
+    large = crop_dialog.frmCrop(window, 720, 576, 1)
+    check(large.width() == round(small.width() * 1.25) and large.height() == round(small.height() * 1.25), f"crop dialog: {large.width()}x{large.height()} vs {small.width()}x{small.height()}")
+    check(any(c[0] is font for c in large.called("setFont")) and not any(c[0] is font for c in small.called("setFont")), "crop dialog: the font of the main window only at 125 %")
+    print("Dialog size (rest): OK (message boxes, input boxes, VB6 forms follow UI_SCALE)")
+
+
 def test_tick_shape(tmp, videos):
     """The green tick of the menu entries: three points inside the square, the tip lower than the ends, the long stroke on the right; the style is made when it is asked for."""
     import tickshape
@@ -8438,7 +8935,17 @@ def test_tick_shape(tmp, videos):
     g = tickshape.TICK_GREEN
     check(g[1] > g[0] and g[1] > g[2] and tickshape.TICK_ON_HIGHLIGHT[1] > tickshape.TICK_ON_HIGHLIGHT[0], f"both colours are green: {g} {tickshape.TICK_ON_HIGHLIGHT}")
     src = open(os.path.join(ROOT, "ui", "vbqt.py"), encoding="utf-8").read()
-    check("menustyle.install(app)" in src and "MEDIAMAKER_PLAIN_MENU" in open(os.path.join(ROOT, "menustyle.py"), encoding="utf-8").read(), "the style is installed with the theme and can be switched off")
+    check("menustyle.install(app)" in src and "tick_menu_wanted" in open(os.path.join(ROOT, "menustyle.py"), encoding="utf-8").read(), "the style is installed with the theme (when wanted)")
+    check(tickshape.tick_menu_wanted({}) is False and tickshape.tick_menu_wanted({"MEDIAMAKER_TICK_MENU": "1"}) is True
+          and tickshape.tick_menu_wanted({"MEDIAMAKER_TICK_MENU": "1", "MEDIAMAKER_PLAIN_MENU": "1"}) is False, "the style is off unless MEDIAMAKER_TICK_MENU=1")
+    import mediamaker
+    check(callable(mediamaker.watch_none_refcount), "debug mode: the reference count of None is watched")
+    check("status=" in inspect.signature(mediamaker.watch_none_refcount).parameters.__str__() or "status" in inspect.signature(mediamaker.watch_none_refcount).parameters,
+          "debug mode: the counters of the pictures can be logged with it")
+    check("PySide6>=6.5,<6.9" in open(os.path.join(ROOT, "requirements.txt"), encoding="utf-8").read(), "PySide6 6.12 (None leak) is excluded by requirements.txt")
+    import player as _player
+    check(hasattr(_player.MemoryVlcPlayer, "frame_stats"), "the memory player counts its pictures for the debug log")
+    check(mediamaker.versions_text().startswith("Python "), f"debug log: versions: {mediamaker.versions_text()}")
     print("Menu tick: OK (shape, colours, installed with the theme)")
 
 
@@ -8728,6 +9235,8 @@ def main():
     test_command_icons(tmp, sys.argv[1])
     test_multitrack(tmp, sys.argv[1])
     test_multitrack_window(tmp, sys.argv[1])
+    test_readspeed(tmp, sys.argv[1])
+    test_phases(tmp, sys.argv[1])
     test_batch_run_now(tmp, sys.argv[1])
     test_debug_log_lines(tmp, sys.argv[1])
     test_duplicate_preview(tmp, sys.argv[1])
@@ -8757,10 +9266,16 @@ def main():
     test_install_hint(tmp, sys.argv[1])
     test_install_ffmpeg_offer(tmp, sys.argv[1])
     test_fit_window(tmp, sys.argv[1])
+    test_markdown_no_raw_tags(tmp, sys.argv[1])
+    test_decoder_problem(tmp, sys.argv[1])
+    test_stderr_filter_wanted(tmp, sys.argv[1])
+    test_protect_none_refcount(tmp, sys.argv[1])
     test_restore_library_path(tmp, sys.argv[1])
+    test_instance_lock(tmp, sys.argv[1])
     test_leave(tmp, sys.argv[1])
     test_showinfo_times(tmp, sys.argv[1])
     test_dialog_scale(tmp, sys.argv[1])
+    test_dialog_scale_more(tmp, sys.argv[1])
     test_tick_shape(tmp, sys.argv[1])
     test_counting_note(tmp, sys.argv[1])
     test_play_now(tmp, sys.argv[1])

@@ -21,13 +21,14 @@ PRESETS = {
     "acodec_in": ["mp2", "ac3", "aac", "mp3", "eac3", "dts"],
     "acodec_out": ["aac", "ac3", "mp3"],
     "pad": ["off", "on"],
-    "multitrack": ["off", "on"],
+    "multitrack": ["dvd", "on", "off"],
     "player": ["memory", "embed"],
     "dialog_style": ["tabs", "list"],
     "file_dialog": ["qt", "native"],
     "cutpoint_filters": ["on", "off"],
     "restore_backup": ["on", "off"],
     "copy_mode_notice": ["on", "off"],
+    "update_check": ["on", "off"],
     "paused_preview": ["vlc", "ffmpeg"],
     "search_pictures": ["on", "off"],
 }
@@ -105,7 +106,7 @@ OPTION_GROUPS = (
     ("Logo", ("overlay_opacity", "logo_conf", "logo_extra")),
     ("Audio/Subtitles", ("audio", "multitrack", "aflags")),
     ("Batch", ("path_map", "batch")),
-    ("Technical", ("floor", "detect", "player", "vlc_args", "hide_messages", "dialog_style", "file_dialog", "sessions_dir", "restore_backup", "copy_mode_notice", "paused_preview", "cutpoint_filters", "known_files", "cutpoint_length")),
+    ("Technical", ("floor", "detect", "player", "vlc_args", "hide_messages", "dialog_style", "file_dialog", "sessions_dir", "restore_backup", "copy_mode_notice", "update_check", "paused_preview", "cutpoint_filters", "known_files", "cutpoint_length")),
     ("Tools", ("vlc", "terminal")),
 )
 
@@ -154,6 +155,8 @@ def validate_options(o: dict) -> list[str]:
         errors.append('"paused_preview" must be vlc or ffmpeg.')
     if "copy_mode_notice" in o and o["copy_mode_notice"] not in ("on", "off"):
         errors.append('"copy_mode_notice" must be on or off.')
+    if "update_check" in o and o["update_check"] not in ("on", "off"):
+        errors.append('"update_check" must be on or off.')
     if "restore_backup" in o and o["restore_backup"] not in ("on", "off"):
         errors.append('"restore_backup" must be on or off.')
     if "cutpoint_filters" in o and o["cutpoint_filters"] not in ("on", "off"):
@@ -162,8 +165,8 @@ def validate_options(o: dict) -> list[str]:
         errors.append('"file_dialog" must be qt or native.')
     if "dialog_style" in o and o["dialog_style"] not in ("tabs", "list"):
         errors.append('"dialog_style" must be tabs or list.')
-    if "multitrack" in o and o["multitrack"] not in ("on", "off"):
-        errors.append('"multitrack" must be on or off.')
+    if "multitrack" in o and o["multitrack"] not in ("on", "off", "dvd"):
+        errors.append('"multitrack" must be on, off or dvd.')
     return errors
 
 
@@ -221,6 +224,8 @@ DEFAULT_PROFILES = {
     'MPEG3': 'description="MPEG 16:7 (720x316), 25 FPS, 3072 and 192 KBit/s" scale="720:316" sws_flags="lanczos" fps="25.000" bv="3072k" acodec_in="mp2" acodec_out="aac" ar="48000" ba="192k"',
     'TV RIP (SD)': 'description="MPEG-TS (SD 720x576), 25 FPS, 3072 and 192 KBit/s" scale="720:576" sws_flags="lanczos" fps="25.000" bv="3072k" acodec_in="mp2" acodec_out="aac" ar="48000" ba="192k"',
     'TV RIP (HD)': 'description="MPEG-TS (HD 1280x720), 25 FPS, 5120 and 256 KBit/s" scale="1280:720" sws_flags="lanczos" fps="25.000" bv="5120k" acodec_in="mp2" acodec_out="aac" ar="48000" ba="256k"',
-    'DVD_PAL': 'description="DVD PAL 16:7 (720x304), with 25 FPS, 5120 and 192 KBit/s" scale="720:428" sws_flags="lanczos" fps="25.000" bv="5120k" acodec_in="ac3" acodec_out="aac" ar="48000" ba="192k"',
-    'DVD_NTSC': 'description="DVD NTSC 16:7 (720x304), with 29.97 FPS, 2560 and 192 KBit/s" scale="720:428" sws_flags="lanczos" fps="29.970" bv="2560k" acodec_in="ac3" acodec_out="aac" ar="48000" ba="192k"',
+    'DVD_PAL_AC3': 'description="DVD PAL 16:7 (720x304) for audio codec AC3, with 25 FPS, 5120 and 192 KBit/s" scale="720:428" sws_flags="lanczos" fps="25.000" bv="5120k" acodec_in="ac3" acodec_out="aac" ar="48000" ba="192k"',
+    'DVD_PAL_PCM': 'description="DVD PAL 16:7 (720x304) for audio codec PCM, with 25 FPS, 5120 and 192 KBit/s" scale="720:428" sws_flags="lanczos" fps="25.000" bv="5120k" acodec_in="pcm_dvd" acodec_out="aac" ar="48000" ba="192k"',
+    'DVD_NTSC_AC3': 'description="DVD NTSC 16:7 (720x304) for audio codec AC3, with 29.97 FPS, 2560 and 192 KBit/s" scale="720:428" sws_flags="lanczos" fps="29.970" bv="2560k" acodec_in="ac3" acodec_out="aac" ar="48000" ba="192k"',
+    'DVD_NTSC_PCM': 'description="DVD NTSC 16:7 (720x304) for audio codec PCM, with 29.97 FPS, 2560 and 192 KBit/s" scale="720:428" sws_flags="lanczos" fps="29.970" bv="2560k" acodec_in="pcm_dvd" acodec_out="aac" ar="48000" ba="192k"',
 }

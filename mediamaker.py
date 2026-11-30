@@ -48,8 +48,12 @@ import containers                                                     # noqa: E4
 import tracks                                                         # noqa: E402
 import tracks_dialog                                                  # noqa: E402
 import dvd                                                            # noqa: E402
+import phases                                                         # noqa: E402
+import readspeed                                                      # noqa: E402
 import ifo                                                            # noqa: E402
 import buildinfo                                                      # noqa: E402
+import updatecheck                                                    # noqa: E402
+from instancelock import InstanceLock                                 # noqa: E402
 import helpdialogs                                                    # noqa: E402
 from stills import StillPreview                                       # noqa: E402
 import mediaprobe                                                     # noqa: E402
@@ -68,9 +72,10 @@ from runner import expected_frames, run_ffmpeg, total_seconds, verify_output   #
 import info                                                          # noqa: E402
 import logo as logo_module                                           # noqa: E402
 import seek                                                          # noqa: E402
-from player import debug_log                                         # noqa: E402
+from player import debug_log, fit_rect                                         # noqa: E402
 from border import border_at                                         # noqa: E402
 from logo import confidence_at                                       # noqa: E402
+import decoders  # noqa: E402
 from mediaprobe import display_aspect, install_command, MediaInfo, ProbeError, ToolMissing, count_video_packets, first_frame_number, probe as full_probe  # noqa: E402
 from profiles import (ADVANCED_OPTIONS, multitrack_from_old, GROUP_TEXTS, HIDDEN_OPTIONS, OPTION_GROUPS, PRESETS, PROFILE_KEYS, REMOVED_OPTIONS, RENAMED_OPTIONS, default_name, normalize_bitrate,  # noqa: E402
                       is_on, onoff, ordered_profile, profile_from_segment, valid_profile_name, validate_options, validate_profile,
@@ -97,7 +102,57 @@ OPEN_FILTERS = ("MPEG transport stream (*.ts);;MP4 video file (*.mp4);;MPEG A/V 
 def quick_probe(path: str) -> MediaInfo:
     """Quick analysis: reads only the start and end of the file (important on network drives). The number of frames is
         estimated from duration and frame rate and counted exactly later in the background."""
-    return full_probe(path, exact_frames=False)
+    info = full_probe(path, exact_frames=False)
+    if dvd.split(path) and (info.duration < 1 or any(a.sample_rate == 0 for a in info.audio)):
+        # a VOB file whose sound starts late (VTS_08_1 of a disc: 0 channels, duration 0.04 s, a video rate of 104 Mbit/s): ffprobe has to look further into the file
+        try:
+            info = full_probe(path, exact_frames=False, probe_args=dvd.PROBE_ARGS)
+            if any(a.sample_rate == 0 for a in info.audio):
+                info = full_probe(path, exact_frames=False, probe_args=dvd.PROBE_ARGS_LONG)
+        except ProbeError:
+            pass
+    return info
+
+
+def codec_matches(codec: str, wanted: str) -> bool:
+    """Is this the codec that the profile asks for (acodec_in)? "pcm" is also pcm_dvd (the LPCM sound of a DVD) and the other pcm_...; otherwise the names are the same."""
+    return bool(codec) and bool(wanted) and (codec == wanted or codec.startswith(wanted + "_"))
+
+
+def existing_dirs(dirs, timeout: float = 1.0) -> list:
+    """The folders of the list that exist. A folder on a network drive that does not answer must not keep the file dialog from opening: what has not answered after `timeout` seconds
+    (all together) is left out."""
+    dirs = list(dirs)
+    if not dirs:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=len(dirs))
+    futures = [pool.submit(os.path.isdir, d) for d in dirs]
+    deadline = time.monotonic() + timeout
+    found = []
+    for d, future in zip(dirs, futures):
+        try:
+            if future.result(timeout=max(0.0, deadline - time.monotonic())):
+                found.append(d)
+        except Exception:
+            pass
+    pool.shutdown(wait=False)
+    return found
+
+
+class UpdateWorker(QtCore.QThread):
+    """Asks the website for a newer AppImage (Help > Update...); `found` is emitted with the release (a dict) or not at all."""
+    found = QtCore.Signal(object)
+
+    def __init__(self, version: str, fetch):
+        super().__init__()
+        self.version = version
+        self.fetch = fetch
+
+    def run(self) -> None:
+        release = updatecheck.newer_release(self.version, self.fetch)
+        if release:
+            self.found.emit(release)
 
 
 class FrameCounter(QtCore.QThread):
@@ -176,6 +231,16 @@ class frmMain(frmMainBase):
         self._vlc_stale = False                         # a picture of a search stays on screen: VLC is not where the slider is (seek_done)
         self._slider_sync_off = False                   # the slider is set without VLC following (seek_done)
         self.track_choice = None                        # the last choice of the multitrack dialog (tracks.Choice), None: Cancel or never asked
+        self._read_speed = None                         # bytes per second for reading the files of this save (measured once; 0 = could not be measured, None = not yet)
+        self._save_plan = None                          # phases.PhasePlan of the save in preparation (then it is in self._render)
+        self._job_plan = None                           # (PhasePlan, label) of a job with an estimate (the clip around a cut)
+        self._seek_rate = None                          # film seconds per second that ffmpeg ran through up to a cut the last time (the estimate for the next clip)
+        self._timed = None                              # the phase that advances with the time: {plan, key, label, start}
+        self._timer = None
+        self._encode_ratio = None                       # seconds of film written per second in the last save of this session (the estimate for the next)
+        self._first_tracks = None                       # the tracks of the first file, read for the track choice (not read again for the job)
+        self._tracks_worker = None
+        self._subtitle_wait = None                      # (seconds, bytes, speed) for reading the recording once, for the warning in the multitrack dialog
         self._dvd_job = False                           # the job that is being made is in DVD mode (pick_tracks)
         self._last_save = None                          # what the last save did: command, ffmpeg messages, frames expected / written (for the debug package)
         self._dvd_tracks = None                         # DVD mode: the tracks of all the parts that are used, as one list (tracks.merge); the command and the checks need the codecs
@@ -190,6 +255,7 @@ class frmMain(frmMainBase):
         self._bar = (0.0, "")                   # progress bar: (percent, text)
         self._first_fn = first_fn
         self._seek_worker = None
+        self._prepare_worker = None                     # the thread that makes the command of a save (save_video)
         self._logo_refs: dict = {}              # mask -> reference logo (LogoRef)
         self.delogo_refs: dict = {}             # delogo rectangle -> reference logo (set when the rectangle is defined)
         self._thumb_loaders: list = []
@@ -228,11 +294,13 @@ class frmMain(frmMainBase):
 
     # ------------------------------------------------------------------ Messages (replaceable for tests)
     def msg(self, text: str) -> None:
-        QtWidgets.QMessageBox.warning(self, "MediaMaker", text)
+        import dialogs
+        dialogs.message(self, "warning", text)
 
     def ask(self, text: str) -> bool:
+        import dialogs
         button = QtWidgets.QMessageBox.StandardButton
-        return QtWidgets.QMessageBox.question(self, "MediaMaker", text, button.Yes | button.No) == button.Yes
+        return dialogs.message(self, "question", text, button.Yes | button.No) == button.Yes
 
     def edit_pairs(self, title: str, pairs: dict, groups=None, start: int = 0) -> Optional[dict]:
         import dialogs
@@ -241,12 +309,14 @@ class frmMain(frmMainBase):
                                   advanced=ADVANCED_OPTIONS if groups is OPTION_GROUPS else None, show_advanced=self._show_advanced)
 
     def inform(self, text: str) -> None:
-        QtWidgets.QMessageBox.information(self, "MediaMaker", text)
+        import dialogs
+        dialogs.message(self, "information", text)
 
     def ask3(self, text: str) -> str:
         """Yes/No/Cancel question: "yes", "no" or "cancel"."""
+        import dialogs
         button = QtWidgets.QMessageBox.StandardButton
-        answer = QtWidgets.QMessageBox.question(self, "MediaMaker", text, button.Yes | button.No | button.Cancel)
+        answer = dialogs.message(self, "question", text, button.Yes | button.No | button.Cancel)
         return {button.Yes: "yes", button.No: "no"}.get(answer, "cancel")
 
     def ask_save_file(self, title: str, suggestion: str, filters: str) -> str:
@@ -257,11 +327,15 @@ class frmMain(frmMainBase):
             name, self._save_filter = QtWidgets.QFileDialog.getSaveFileName(self, title, suggestion, filters)
             return name
         dialog = QtWidgets.QFileDialog(self, title, os.path.dirname(suggestion), filters)
+        import dialogs
+        dialogs.scale_font(dialog, dialogs.ui_factor(self), self)
         dialog.setAcceptMode(QtWidgets.QFileDialog.AcceptMode.AcceptSave)
         dialog.setFileMode(QtWidgets.QFileDialog.FileMode.AnyFile)
         dialog.setOption(QtWidgets.QFileDialog.Option.DontUseNativeDialog, True)
         dialog.selectFile(os.path.basename(suggestion))
-        recent = [d for d in self.settings.recent_dirs if os.path.isdir(d)]
+        started = time.monotonic()
+        recent = existing_dirs(self.settings.recent_dirs)
+        debug_log(f"save: file dialog opens ({len(recent)} of {len(self.settings.recent_dirs)} recent folders, checked in {time.monotonic() - started:.1f} s)")
         if recent:
             dialog.setHistory(recent)
             dialog.setSidebarUrls([QtCore.QUrl.fromLocalFile(d) for d in recent])
@@ -401,6 +475,7 @@ class frmMain(frmMainBase):
         self.setWindowTitle(f"MediaMaker {VERSION}")
         self.apply_scale()
         self.style_delogo_frame()
+        self.arrange_menus()
         self.add_debug_menu()
         for button in self.cmdCommand:                               # the symbols of the column of buttons: Qt takes about 16 px, VB6 drew them nearly as large as the button (25 px)
             button.setIconSize(QtCore.QSize(self.command_icon_size, self.command_icon_size))
@@ -507,10 +582,12 @@ class frmMain(frmMainBase):
         self.stills.shutdown()
         workers = (self._counters + self._thumb_loaders + ([self._seek_worker] if self._seek_worker else [])
                    + ([self._render_worker] if self._render_worker else []))
+        debug_log(f"closing: {len(workers)} background jobs are cancelled")
         for worker in workers:
             worker.cancel()
         for worker in workers:
-            worker.wait(5000)
+            if not worker.wait(5000):
+                debug_log(f"closing: {type(worker).__name__} does not end within 5 s")
         self.player.shutdown()
 
     def lblText_Upd(self) -> None:
@@ -617,10 +694,10 @@ class frmMain(frmMainBase):
         found = sorted({a.codec for a in audio if a.codec})
         name = self.matching_profile_name()
         used = f'the profile "{name}"' if name else "the profile in use"
-        candidates = [n for n, p in self.settings.profiles.items() if p.get("acodec_in") in found]
+        candidates = [n for n, p in self.settings.profiles.items() if any(codec_matches(c, p.get("acodec_in", "")) for c in found)]
         if not candidates:
             self.msg(f'You are loading the file "{os.path.basename(fn)}" with {used}, which expects an audio stream of type "{wanted}". The file has: {", ".join(found) or "(unknown)"}.\n'
-                     f'No saved profile expects one of these types. Please change "acodec_in" in the profile (Edit => Profile...) or save a profile that does.')
+                     f'No saved profile expects one of these types. Please change "acodec_in" in the profile (Config => Profile...) or save a profile that does.')
             return None
         profiles = self.settings.profiles
         items = [f"{n}: {profiles[n].get('description', '')}" for n in candidates]
@@ -652,10 +729,10 @@ class frmMain(frmMainBase):
         names = list(profiles)
         items = [f"{n}: {profiles[n].get('description', '')}" for n in names]
         index = self.ask_choice("MediaMaker", "Please choose the target profile (size, frame rate and bit rates of the new video).\n"
-                                "You can change it later (Edit => Load profile) or edit it (Edit => Profile...).", items,
+                                "You can change it later (Config => Load profile) or edit it (Config => Profile...).", items,
                                 names.index("SD") if "SD" in names else 0)
         if index is None:
-            self.msg("No target profile is chosen. Choose one with Edit => Load profile before you open a video.")
+            self.msg("No target profile is chosen. Choose one with Config => Load profile before you open a video.")
             return False
         self.load_profile(names[index])
         return True
@@ -790,6 +867,16 @@ class frmMain(frmMainBase):
             return False
         return True
 
+    def warn_decoder(self, codec: str) -> None:
+        """The video codec of the file has no decoder of its own in this ffmpeg (openSUSE without Packman): said once per codec and run of the program."""
+        shown = self.__dict__.setdefault("_decoder_warned", set())
+        if codec in shown:
+            return
+        text = decoders.decoder_problem(codec)
+        if text:
+            shown.add(codec)
+            self.msg(text)
+
     def OpenVideo(self, fn: str) -> bool:
         fn = os.path.abspath(os.path.expanduser(fn))             # always store with the full path
         if not self.has_profile() and self.settings.profiles and not self.ask_first_profile():      # (profiles exist, none is chosen yet: the user chooses)
@@ -814,6 +901,7 @@ class frmMain(frmMainBase):
             self.msg(f"File {fn} does not exist or could not be analyzed: {e}")
             return False
         self.busy(False)
+        self.warn_decoder(info.video.codec)
         profile, opts = self.profile, self.options
         audio = info.audio
         if not audio:
@@ -822,13 +910,15 @@ class frmMain(frmMainBase):
         if len(audio) > 1:
             # several audio tracks: choose the n-th with the codec of the profile (acodec_in); the number is the stream index
             wanted = profile.get("acodec_in", "")
-            same = [a for a in audio if a.codec == wanted]
+            same = [a for a in audio if codec_matches(a.codec, wanted)]
             if not same:
                 wanted = self.offer_profile_for_audio(fn, wanted, audio)
                 if wanted is None:
                     return False
                 profile = self.profile
-                same = [a for a in audio if a.codec == wanted]
+                same = [a for a in audio if codec_matches(a.codec, wanted)]
+            if dvd.split(fn):
+                same.sort(key=lambda a: a.stream_id)          # VOB: the first track is the one with the lowest id, in every part (the parts list them in different orders)
             n = int(opts.get("audio", 1))
             if n > len(same):
                 self.msg(f"Warning: there is no audio track \"{n}\" in the source video; the value has been changed "
@@ -837,6 +927,8 @@ class frmMain(frmMainBase):
                 self.settings.set_option("audio", 1)
                 self.settings.save()
             chosen, selector = same[n - 1], str(same[n - 1].index)
+            if dvd.split(fn) and chosen.stream_id:
+                selector = f"i:{chosen.stream_id}"        # VOB: the stream id (0x82); the index depends on how far ffprobe / ffmpeg look into the file (VTS_08_1: 2 or 4, the saved film had the DTS track)
         else:
             chosen, selector = audio[0], "a"
         v = info.video
@@ -854,6 +946,8 @@ class frmMain(frmMainBase):
             total_frames=total, fps=v.fps, width=v.width, height=v.height, vbitrate_kbit=v.bitrate // 1000,
             abitrate_kbit=chosen.bitrate // 1000, audio_sel=selector, crop_top=0, crop_bottom=0, crop_left=0,
             crop_right=0, sample_rate=chosen.sample_rate, mask="", first_frame=first))
+        if known:
+            self._fix_vob_rates(self.segments[-1])
         self.settings.last = fn
         if self.verify_first_frame:
             self._verify_first.add(fn)
@@ -915,6 +1009,22 @@ class frmMain(frmMainBase):
         except (TypeError, ValueError):
             return 200
 
+    def _fix_vob_rates(self, seg) -> None:
+        """A VOB file whose time stamps jump (a new cell) has a wrong duration in its container (VTS_08_1: 0.04 s), and the video rate worked out from it is nonsense (104 Mbit/s).
+        With the exact number of frames the duration is known: the video rate is then worked out again from the size of the file (95 % of what is not sound), as mediaprobe does."""
+        if not dvd.split(seg.path) or seg.vbitrate_kbit <= dvd.MAX_VIDEO_KBIT:
+            return
+        seconds = (seg.total_frames - seg.first_frame) / float(seg.fps) if float(seg.fps) else 0
+        try:
+            size = os.path.getsize(seg.path)
+        except OSError:
+            return
+        if seconds <= 0 or size <= 0:
+            return
+        kbit = max(0, int(0.95 * (size * 8 / seconds / 1000 - seg.abitrate_kbit)))
+        debug_log(f"{seg.path}: video rate {seg.vbitrate_kbit} kbit/s is not possible for a DVD, worked out again from size and duration: {kbit} kbit/s")
+        seg.vbitrate_kbit = kbit
+
     def frames_counted(self, path: str, frames: int, dropped: int, key_pts: float) -> None:
         """Exact result of the counting: total number of frames and, where the user has not changed anything, the end."""
         if self.settings.remember_file(path, frames, dropped, key_pts, self.known_limit()):
@@ -928,6 +1038,7 @@ class frmMain(frmMainBase):
             seg.total_frames = total
             seg.end = total if seg.end == old else min(seg.end, total)
             seg.start = min(seg.start, max(seg.end - 1, seg.first_frame))
+            self._fix_vob_rates(seg)
             self.lvwSegments.set_row(i, segment_row(seg, i + 1))
             if i == self.current:
                 self.Slider1.blockSignals(True)
@@ -1180,7 +1291,12 @@ class frmMain(frmMainBase):
 
     # ------------------------------------------------------------------ Multitrack (option multitrack; tracks.py, tracks_dialog.py)
     def multitrack_on(self) -> bool:
-        return self.options.get("multitrack", "off") == "on"
+        return self.options.get("multitrack", "dvd") == "on"
+
+    def multitrack_dialog(self) -> bool:
+        """Does the dialog for the tracks open when saving? Option multitrack: on = always, off = never, dvd = only in DVD mode (dvd_mode())."""
+        mode = self.options.get("multitrack", "dvd")
+        return mode == "on" or (mode == "dvd" and self.dvd_mode())
 
     def tracks_of(self, path: str, probe_args: tuple = ()):
         return self._track_fn(path, probe_args=probe_args) if probe_args else self._track_fn(path)
@@ -1200,32 +1316,142 @@ class frmMain(frmMainBase):
 
     def ask_tracks(self, track_list, output: str, file_text: str, initial, main_audio: int, dvd: bool = False):
         """The multitrack dialog: the choice (tracks.Choice), tracks_dialog.DEFAULTS (the button Defaults) or None (Cancel). dvd: DVD mode (the ids are shown)."""
-        return tracks_dialog.run_dialog(self, track_list, output, file_text, initial, main_audio, dvd, getattr(self, "_languages_note", "") if dvd else "")
+        return tracks_dialog.run_dialog(self, track_list, output, file_text, initial, main_audio, dvd, getattr(self, "_languages_note", "") if dvd else "", getattr(self, "_subtitle_wait", None))
 
     def pick_tracks(self, output: str) -> bool:
-        """After the name of the file has been chosen: with the option multitrack, or in DVD mode, the dialog opens (only if the source has more than one audio track or any
-        subtitle track). OK: the choice; Defaults: only the main audio track, no subtitles (in DVD mode the first sound track, by its id); Cancel: saving stops (as in VB6, and in
-        both modes). False: the job cannot be made (said, or cancelled)."""
+        """After the name of the file has been chosen: the dialog opens as the option multitrack says (on: always, off: never, dvd: in DVD mode), and only if the source has more
+        than one audio track or any subtitle track. OK: the choice; Defaults: only the main audio track, no subtitles (in DVD mode the first sound track, by its id); Cancel: saving
+        stops (as in VB6, and in both modes). Without the dialog in DVD mode (multitrack off) the Defaults are used. False: the job cannot be made (said, or cancelled).
+        This is the version that waits for the files (the batch); save_video reads them in the background (pick_tracks_async) and then calls choose_tracks as well."""
+        if not self.begin_tracks():
+            return True
+        if self._dvd_job:
+            self.busy(True)
+        try:
+            info = self.read_track_info()
+        finally:
+            if self._dvd_job:
+                self.busy(False)
+        return self.choose_tracks(output, info)
+
+    def begin_tracks(self) -> bool:
+        """The state of the track choice for a new job; False if there is nothing to ask or read (the multitrack dialog does not open: option multitrack)."""
         self._dvd_job = self.dvd_mode()
         self._dvd_tracks = None
+        self._first_tracks = None
         self._languages_note = ""
-        if not self._dvd_job and not self.multitrack_on():
-            return True
+        self._subtitle_wait = None
+        self._read_speed = None
+        self._save_plan = None
+        if not self.multitrack_dialog():
+            self.track_choice = None
+            return False
+        return True                                     # (DVD mode with multitrack off: nothing is read; the segments' own audio track is used: acodec_in of the profile, the first one)
+
+    def read_speed(self, paths) -> Optional[float]:
+        """How fast the files can be read (bytes per second): measured once for a save (a few seconds at most), then kept. None if it cannot be found out. Runs in a thread."""
+        if self._read_speed is None:
+            started = time.monotonic()
+            self._read_speed = readspeed.speed_of(paths) or 0
+            debug_log(f"save: reading speed {self._read_speed / 1e6:.1f} MB/s, measured in {time.monotonic() - started:.1f} s")
+        return self._read_speed or None
+
+    def source_files(self) -> list:
+        return list(dict.fromkeys(f for s in self.segments for f in dvd.files_of(s.path)))
+
+    def read_track_info(self, report=None) -> dict:
+        """The part of the track choice that has to read the files (ffprobe, on a network drive tens of seconds): no Qt here, it runs in a thread. The tracks of the first file (DVD mode:
+        of all parts, merged: a subtitle track may turn up only in a later part), those of the other files (for the check that they fit; an error is kept and told only if the choice
+        needs it), and the time that reading the recording once takes (if there are subtitles to choose: the dialog warns about it)."""
         first = self.segments[0]
+        info: dict = {"others": {}}
         probe = dvd.PROBE_ARGS if self._dvd_job else ()
+        started = time.monotonic()
+        if report is not None:                                         # how long this will take: the bar goes by it
+            files = self.source_files()
+            speed = self.read_speed(files)
+            if speed:
+                sizes = [os.path.getsize(f) for f in files if os.path.exists(f)]
+                report(phases.tracks_seconds(sizes, speed, self._dvd_job))
+            started = time.monotonic()
         try:
             track_list = self.tracks_of(first.path, probe)
-            if self._dvd_job:                                          # the streams of ALL parts that are used: a subtitle track may turn up only in a later one
-                self.busy(True)
+            for path in sorted({s.path for s in self.segments} - {first.path}):
                 try:
-                    track_list = tracks.merge([track_list] + [self.tracks_of(path, probe) for path in sorted({s.path for s in self.segments} - {first.path})])
-                finally:
-                    self.busy(False)
-                self._dvd_tracks = track_list
-                self._languages_note = ifo.note(first.path, ifo.apply(track_list, first.path))                    # the languages of the tracks come from VTS_nn_0.IFO (the VOB files have none)
+                    info["others"][path] = self.tracks_of(path, probe)
+                except Exception as e:
+                    info["others"][path] = e
+            if self._dvd_job:
+                bad = [e for e in info["others"].values() if isinstance(e, Exception)]
+                if bad:
+                    raise bad[0]
+                track_list = tracks.merge([track_list] + list(info["others"].values()))
+                info["note"] = ifo.note(first.path, ifo.apply(track_list, first.path))        # the languages of the tracks come from VTS_nn_0.IFO (the VOB files have none)
         except Exception as e:
-            self.msg(f"The tracks of {os.path.basename(first.path)} cannot be read: {e}")
+            info["error"] = f"The tracks of {os.path.basename(first.path)} cannot be read: {e}"
+            return info
+        info["track_list"] = track_list
+        debug_log(f"save: tracks read in {time.monotonic() - started:.1f} s")
+        if track_list.subtitles and tracks.needs_dialog(track_list):
+            started = time.monotonic()
+            files = self.source_files()
+            info["wait"] = readspeed.wait_of(files, self.read_speed(files)) if report is not None else readspeed.subtitle_wait(files)
+            debug_log(f"save: time for reading the recording {info['wait']} ({time.monotonic() - started:.1f} s)")
+        return info
+
+    def pick_tracks_async(self, output: str, then) -> None:
+        """pick_tracks for the save: the files are read in the background (the bar says so, the button Cancel works), then the dialog; then(True) goes on, then(False) = stop."""
+        if not self.begin_tracks():
+            then(True)
+            return
+        info: dict = {}
+
+        def read(cancel) -> int:
+            info.update(self.read_track_info(getattr(cancel, "estimate", None)))
+            if cancel():
+                raise seek.SeekCancelled()
+            return 0
+
+        def finish(_result=None) -> None:
+            self.end_action()
+            then(self.choose_tracks(output, info))
+
+        def failed(text: str) -> None:
+            self.end_action()
+            self.msg(f"The tracks cannot be read: {text}")
+            then(False)
+
+        worker = seek.SeekWorker(read)
+        if not self.begin_action("Reading tracks", worker.cancel, block="edit", text="Reading the audio and subtitle tracks..."):
+            then(False)
+            return
+        worker.estimate.connect(lambda seconds: self.begin_timed(phases.PhasePlan([("tracks", seconds)]), "tracks", "Reading the audio and subtitle tracks"))
+        worker.done.connect(finish)
+        worker.failed.connect(failed)
+        worker.finished.connect(lambda: self.tracks_read_finished(worker, then))               # (after a cancel nothing else is emitted)
+        self._tracks_worker = worker
+        worker.start()
+
+    def tracks_read_finished(self, worker, then) -> None:
+        if worker.cancelled:
+            self.end_action()
+            debug_log("save: cancelled while the tracks were read")
+            then(False)
+
+    def choose_tracks(self, output: str, info: dict) -> bool:
+        """The rest of pick_tracks, with what read_track_info found: the dialog (or the defaults), the check that the other files have these tracks."""
+        ask = self.multitrack_dialog()
+        first = self.segments[0]
+        if "error" in info:
+            self.msg(info["error"])
             return False
+        track_list = info["track_list"]
+        if self._dvd_job:
+            self._dvd_tracks = track_list
+            self._languages_note = info.get("note", "")
+        else:
+            self._first_tracks = track_list
+        self._subtitle_wait = info.get("wait")
         if not tracks.needs_dialog(track_list):
             self.track_choice = None
             return True
@@ -1233,8 +1459,11 @@ class frmMain(frmMainBase):
             self.msg(f"The files are the video files of a DVD ({dvd.title_set(first.path)}): DVD mode is used, with re-encoding (concat filter). Copy mode is not used.")
         main = int(first.audio_sel.split(":")[1]) if ":" in first.audio_sel and first.audio_sel.split(":")[1].isdigit() else 0
         initial = tracks.to_indexes(self.track_choice, track_list) if self._dvd_job else self.track_choice      # (the choice of the last time names the tracks by their ids in DVD mode)
-        choice = (self.ask_tracks(track_list, output, os.path.basename(first.path), initial, main, dvd=True) if self._dvd_job
-                  else self.ask_tracks(track_list, output, os.path.basename(first.path), initial, main))
+        if not ask:
+            choice = tracks_dialog.DEFAULTS                          # DVD mode with multitrack off: no dialog, the defaults
+        else:
+            choice = (self.ask_tracks(track_list, output, os.path.basename(first.path), initial, main, dvd=True) if self._dvd_job
+                      else self.ask_tracks(track_list, output, os.path.basename(first.path), initial, main))
         if choice is None:
             return False                                              # Cancel stops saving (VB6: streams = "Cancel"); in both modes
         if choice == tracks_dialog.DEFAULTS:                         # the button Defaults: the normal way without the dialog
@@ -1243,11 +1472,9 @@ class frmMain(frmMainBase):
             choice = tracks.to_ids(choice, track_list)                # the ids mean the same in every part of the DVD, the positions do not
         self.track_choice = choice
         if self.track_choice:
-            for path in sorted({s.path for s in self.segments} - {first.path}):
-                try:
-                    other = self.tracks_of(path)
-                except Exception as e:
-                    self.msg(f"The tracks of {os.path.basename(path)} cannot be read: {e}")
+            for path, other in info["others"].items():
+                if isinstance(other, Exception):
+                    self.msg(f"The tracks of {os.path.basename(path)} cannot be read: {other}")
                     return False
                 if not tracks.fits(self.track_choice, other, lenient_subtitles=self._dvd_job):
                     self.msg(f"{os.path.basename(path)} does not have the tracks that were chosen for {os.path.basename(first.path)} (the choice is for the tracks of the first "
@@ -1262,7 +1489,7 @@ class frmMain(frmMainBase):
             return None
         if self._dvd_tracks is not None and dvd.is_dvd_structure([s.path for s in job.segments]):
             return self._dvd_tracks                                    # (made when the tracks were chosen: the subtitles of a later part are in it)
-        return self.tracks_of(job.segments[0].path)
+        return self._first_tracks or self.tracks_of(job.segments[0].path)
 
     def container_ok(self, output: str, copy: bool, job=None) -> bool:
         """Does the file type of the target file allow what is to be saved (containers.check)? An error is told and stops; if only something is left out (chapters
@@ -1272,7 +1499,7 @@ class frmMain(frmMainBase):
         errors = []
         if choice and choice.subtitles and self.segments:
             try:
-                track_list = self._dvd_tracks if self._dvd_job and self._dvd_tracks is not None else self.tracks_of(self.segments[0].path)
+                track_list = self._dvd_tracks if self._dvd_job and self._dvd_tracks is not None else (self._first_tracks or self.tracks_of(self.segments[0].path))
             except Exception:
                 track_list = None
             for index, _ in choice.subtitles:
@@ -1316,55 +1543,183 @@ class frmMain(frmMainBase):
             return
         output = self.choose_output(kind)
         if output is None:
+            debug_log("save: no target file chosen")
             return
-        if not self.pick_tracks(output):
-            return
+        debug_log(f"save: target {output}, multitrack {self.multitrack_on()}, copy mode {self.copy_mode_used()}")
+        # The files are read in the background (the bar says so), then the dialog for the tracks (it warns about the time the subtitles need), then the rest.
+        self.pick_tracks_async(output, lambda ok: self.save_continue(output) if ok else debug_log("save: stopped by the track choice (cancelled or not possible)"))
+
+    def save_continue(self, output: str) -> None:
+        """Save as, after the tracks have been chosen: the job, its checks, then the command is made in the background."""
+        debug_log(f"save: track choice {self.track_choice}")
         job = self.make_job(output)
         job.options.update(self.tracks_options())
         copy = self.copy_mode_used()
         if not self.check_job(job) or not self.container_ok(output, copy, job):
             return
         work = tempfile.mkdtemp(prefix="mediamaker_")
+        # Making the command can take a long time (ffprobe reads the start of the files, on a network drive tens of seconds; DVD mode with subtitles measured 40 s): it is done
+        # in the background, with the bar "Preparing job..." and the button Cancel, and the window does not freeze.
+        made: dict = {}
+
+        def prepare(cancel) -> int:
+            try:
+                if getattr(cancel, "estimate", None):
+                    estimates = self.save_estimates(job, copy)
+                    if estimates:
+                        cancel.estimate(estimates)
+                made.update(self.build_save_command(job, work, copy))
+            except copymode.CopyModeError as e:
+                made["error"] = str(e)
+            except Exception as e:                                    # e.g. NotImplementedError for subtitles
+                made["error"] = f"The job cannot be built: {e}"
+            if cancel():
+                raise seek.SeekCancelled()
+            return 0
+
+        worker = seek.SeekWorker(prepare)
+        if not self.begin_action("Preparing job", worker.cancel, block="edit", text="Preparing job..."):
+            shutil.rmtree(work, ignore_errors=True)
+            return
+        debug_log("save: preparing the job (command, lists)")
+        worker.estimate.connect(self.prepare_estimated)
+        worker.done.connect(lambda _result: (self.end_action(keep_bar=True), self.save_prepared(job, output, work, made)))
+        worker.failed.connect(lambda text: (self.end_action(), shutil.rmtree(work, ignore_errors=True), self.msg(f"The job cannot be built: {text}")))
+        worker.finished.connect(lambda: self.prepare_finished(worker, work))               # (after a cancel nothing else is emitted)
+        self._prepare_worker = worker
+        worker.start()
+
+    def save_estimates(self, job: Job, copy: bool) -> Optional[dict]:
+        """How long the phases of this save will take (seconds): preparing the job, reading the subtitles, writing the file; from the sizes of the files and the reading speed. None if
+        the speed cannot be found out. No Qt: it runs in the thread that prepares the job."""
+        files = self.source_files()
+        speed = self.read_speed(files)
+        if not speed:
+            return None
+        sizes = [os.path.getsize(f) for f in files if os.path.exists(f)]
+        subtitles = not copy and bool(self.track_choice and self.track_choice.subtitles)
+        dvd_save = bool(self._dvd_job)
+        return {"prepare": phases.prepare_seconds(sizes, speed, scans=dvd_save and subtitles),
+                "subs": phases.subtitle_seconds(sizes, speed, dvd_save) if subtitles else 0.0,
+                "save": sum(sizes) / speed if copy else phases.saving_seconds(total_seconds(job), self._encode_ratio)}
+
+    def prepare_estimated(self, estimates: dict) -> None:
+        """(Qt thread) The estimates of the phases are there: from now on the bar shows how far the preparation has got by the time that has passed."""
+        self._save_plan = phases.PhasePlan([("prepare", estimates["prepare"]), ("subs", estimates["subs"]), ("save", estimates["save"])])
+        self.begin_timed(self._save_plan, "prepare", "Preparing job")
+
+    def job_estimated(self, estimate: dict) -> None:
+        """(Qt thread) A job (_run_job) has estimated its phases: {"label", "phases": [(key, seconds)]}. The bar goes by the time until the job says how far a phase has got."""
+        plan = phases.PhasePlan(estimate["phases"])
+        self._job_plan = (plan, estimate["label"])
+        if plan.phases:
+            self.begin_timed(plan, plan.phases[0][0], estimate["label"])
+
+    def job_phase(self, key: str, fraction: float, eta) -> None:
+        """(Qt thread) The job knows how far the phase `key` has got: the timer stops, the bar shows it (and the remaining time, as far as the estimate or ffmpeg tells it)."""
+        a = self._action
+        if self._job_plan is None or a is None:
+            return
+        self.end_timed()
+        plan, label = self._job_plan
+        step = plan.driven(key, fraction, eta)
+        a["percent"] = max(a["percent"], step.percent)
+        a["text"] = phases.step_text(label, phases.Step(a["percent"], step.remaining), format_duration)
+        self.bar(a["percent"], a["text"])
+
+    def begin_timed(self, plan, key: str, label: str) -> None:
+        """The running action is in a phase that has no events of its own: a timer moves the bar by the time that has passed (see phases.PhasePlan.timed)."""
+        if self._action is None:
+            return
+        self._timed = {"plan": plan, "key": key, "label": label, "start": time.monotonic()}
+        if self._timer is None:
+            self._timer = QtCore.QTimer(self)
+            self._timer.setInterval(400)
+            self._timer.timeout.connect(self.timed_tick)
+        self._timer.start()
+        self.timed_tick()
+
+    def timed_tick(self) -> None:
+        t, a = self._timed, self._action
+        if t is None or a is None:
+            return
+        step = t["plan"].timed(t["key"], time.monotonic() - t["start"])
+        a["percent"] = max(a["percent"], step.percent)
+        a["text"] = phases.step_text(t["label"], step, format_duration)
+        self.bar(a["percent"], a["text"])
+
+    def end_timed(self) -> None:
+        self._timed = None
+        if self._timer is not None:
+            self._timer.stop()
+
+    def prepare_finished(self, worker, work: str) -> None:
+        if worker.cancelled:
+            self.end_action()
+            shutil.rmtree(work, ignore_errors=True)
+            debug_log("save: cancelled while the job was prepared")
+
+    def build_save_command(self, job: Job, work: str, copy: bool) -> dict:
+        """The ffmpeg command of the save and what belongs to it (lists, masks, chapters, the estimate for reading the subtitles): no Qt here, it runs in a thread."""
         plan = None
+        started = time.monotonic()
         lists = {}                                                    # the lists written for ffmpeg (subtitles): kept for the debug package
-        try:
-            if copy:                                                  # copy mode: no filter, -c copy (see copymode.py)
-                plan = copymode.make_plan(job.segments, job.options)
-                list_path = os.path.join(work, "files.txt") if plan.kind == "concat" else None
-                if list_path:
-                    copymode.write_list(plan, list_path)
-                chapters_file = None
-                chapter_text = self.copy_chapter_text(plan, job)
-                if chapter_text:
-                    chapters_file = os.path.join(work, "chapters.txt")
-                    with open(chapters_file, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(chapter_text)
-                command = copymode.build_copy_command(plan, job, list_path, chapters_file=chapters_file, track_list=self.job_tracks(job))
-                expected, total = None, plan.seconds
-            else:
-                write_masks(job.segments, work)                       # removelogoNN.png for the filter
-                chapters_file = self.chapters_path() if self.chapters_valid() else None
-                files = {}
-                command = build_command(job, chapters_file=chapters_file, subtitle_list=os.path.join(work, "subtitles.ffconcat"), files=files, track_list=self.job_tracks(job))
-                for path, text in files.items():                      # the list that cuts the subtitles like the picture (the command reads it)
-                    with open(path, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(text)
-                lists = dict(files)
-                command = ffmpeg_cmd.fill_subtitle_start(command, os.path.join(work, "subtitles.ffconcat"))      # (DVD mode: what ffmpeg subtracts from the times of the list)
-                expected, total = expected_frames(job), total_seconds(job)
-        except copymode.CopyModeError as e:
+        if copy:                                                      # copy mode: no filter, -c copy (see copymode.py)
+            plan = copymode.make_plan(job.segments, job.options)
+            list_path = os.path.join(work, "files.txt") if plan.kind == "concat" else None
+            if list_path:
+                copymode.write_list(plan, list_path)
+            chapters_file = None
+            chapter_text = self.copy_chapter_text(plan, job)
+            if chapter_text:
+                chapters_file = os.path.join(work, "chapters.txt")
+                with open(chapters_file, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(chapter_text)
+            command = copymode.build_copy_command(plan, job, list_path, chapters_file=chapters_file, track_list=self.job_tracks(job))
+            expected, total = None, plan.seconds
+        else:
+            write_masks(job.segments, work)                           # removelogoNN.png for the filter
+            chapters_file = self.chapters_path() if self.chapters_valid() else None
+            files = {}
+            command = build_command(job, chapters_file=chapters_file, subtitle_list=os.path.join(work, "subtitles.ffconcat"), files=files, track_list=self.job_tracks(job))
+            for path, text in files.items():                          # the list that cuts the subtitles like the picture (the command reads it)
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+            lists = dict(files)
+            command = ffmpeg_cmd.fill_subtitle_start(command, os.path.join(work, "subtitles.ffconcat"))      # (DVD mode: what ffmpeg subtracts from the times of the list)
+            expected, total = expected_frames(job), total_seconds(job)
+        debug_log(f"save: command made in {time.monotonic() - started:.1f} s")
+        wait = None
+        if plan is None and os.path.join(work, "subtitles.ffconcat") in command:                        # the subtitles make ffmpeg read the whole recording first (see readspeed.py)
+            files = [f for s in job.segments for f in dvd.files_of(s.path)]
+            wait = readspeed.wait_of(files, self._read_speed) if self._read_speed else readspeed.subtitle_wait(files)         # (the speed was measured for the estimates)
+            debug_log(f"save: reading the subtitles {wait}")
+        return {"plan": plan, "lists": lists, "command": command, "expected": expected, "total": total, "wait": wait}
+
+    def save_prepared(self, job: Job, output: str, work: str, made: dict) -> None:
+        """The command is made (Qt thread again): ffmpeg is started."""
+        if "error" in made:
             shutil.rmtree(work, ignore_errors=True)
-            self.msg(str(e))
+            self.bar(0, "")
+            self.msg(made["error"])
             return
-        except Exception as e:                                        # e.g. NotImplementedError for subtitles
-            shutil.rmtree(work, ignore_errors=True)
-            self.msg(f"The job cannot be built: {e}")
-            return
+        plan, lists, command, expected, total, wait = (made[k] for k in ("plan", "lists", "command", "expected", "total", "wait"))
+        phase_plan, self._save_plan = self._save_plan, None
+        start_text, start_percent = "Preparing job...", 1.0
+        if phase_plan is not None:
+            if wait is None:
+                phase_plan.set("subs", 0.0)                                    # (the estimate counted on subtitles; the command has none)
+            key = "subs" if phase_plan.seconds("subs") > 0 else "save"
+            start_percent = max(1.0, phase_plan.percent_at(key))
+            start_text = phases.step_text("Reading subtitles", phase_plan.timed("subs", 0.0), format_duration) if key == "subs" else phases.step_text(
+                "Saving to target output file", phase_plan.driven("save", 0.0), format_duration)
+        elif wait is not None and wait[0] >= readspeed.WARN_SECONDS:
+            start_text = f"Reading subtitles ({readspeed.format_wait(wait[0])})..."
         dvd_save = plan is None and dvd.is_dvd_structure([s.path for s in job.segments])        # (everything that is new since 864e58d and not the Help menu only happens in DVD mode)
         if dvd_save:
             command = command[:1] + ["-loglevel", "warning"] + command[1:]      # (the runner says "error"; the last one counts: the warnings of ffmpeg, "Non-monotonous DTS" for one, are kept in last_save.json)
         self._render = {"job": job, "output": output, "dir": work, "expected": expected, "total": total, "plan": plan, "chapters": "-map_chapters" in command, "command": command, "dvd": dvd_save,
-                        "lists": dict(lists)}
+                        "lists": dict(lists), "phases": phase_plan, "started": time.monotonic()}
         worker = RenderWorker(command, self._render["total"], work, self._render_fn, frame_progress=dvd_save)
         worker.progress.connect(self.render_progress)
         worker.done.connect(self.render_done)
@@ -1372,14 +1727,25 @@ class frmMain(frmMainBase):
         self._render_worker = worker
         for action in (self.mnuSaveMP4, self.mnuSaveAVI, self.mnuBatch):
             action.setEnabled(False)
-        self.begin_action("Saving", worker.cancel, block="edit", text="Preparing job...")
+        self.begin_action("Saving", worker.cancel, block="edit", text=start_text, percent=start_percent)
         worker.start()
 
     def render_progress(self, p) -> None:
-        text = f"Saving to target output file...  {p.percent:.1f} %"
-        if p.eta is not None:
-            text += f"   remaining {format_duration(p.eta)}"
-        self.bar(p.percent, text)
+        plan = self._render.get("phases") if self._render else None
+        if plan is None:                                              # (no estimate: the percentage of the pictures alone)
+            text = f"Saving to target output file...  {p.percent:.1f} %"
+            if p.eta is not None:
+                text += f"   remaining {format_duration(p.eta)}"
+            self.bar(p.percent, text)
+            return
+        if p.percent <= 0 and plan.seconds("subs") > 0:               # ffmpeg has not made a picture yet: it reads the subtitles
+            step, label = plan.timed("subs", time.monotonic() - self._render["started"]), "Reading subtitles"
+        else:
+            step, label = plan.driven("save", p.percent / 100.0, p.eta), "Saving to target output file"
+        if self._action is not None:
+            self._action["percent"] = max(self._action["percent"], step.percent)
+            step.percent = self._action["percent"]                    # (the bar only moves forward)
+        self.bar(step.percent, phases.step_text(label, step, format_duration))
 
     def render_finished(self) -> dict:
         """Common end of a save: menus and bar back to normal, temporary files removed. Returns the job information."""
@@ -1438,6 +1804,8 @@ class frmMain(frmMainBase):
                 ok, actual, check = True, None, ""
             if info.get("dvd"):
                 self.record_save(info, result, actual, ok)
+            if result.elapsed > 20 and not info.get("plan") and info.get("total"):
+                self._encode_ratio = info["total"] / result.elapsed             # (the estimate for the next save of this session)
             text = f"File was saved in {format_hms(result.elapsed)}."
             plan = info.get("plan")
             if plan is not None:                                      # copy mode
@@ -1521,7 +1889,7 @@ class frmMain(frmMainBase):
         return True
 
     def mnuCopyMode_Click(self):
-        """Edit => Copy mode: saving without re-encoding (see copymode.py). The check mark is switched by Qt before this runs; when it was switched
+        """Config => Copy mode: saving without re-encoding (see copymode.py). The check mark is switched by Qt before this runs; when it was switched
         ON the program warns first (as VB6 did) and switches it off again if the answer is No. The flag is neither saved in the options nor in the
         batch script."""
         if self.mnuCopyMode.isChecked() and not self.ask(
@@ -1546,6 +1914,37 @@ class frmMain(frmMainBase):
         self.mnuReadme.triggered.connect(self.mnuReadme_Click)
         self.mnuAbout = menu.addAction("&About MediaMaker")
         self.mnuAbout.triggered.connect(self.mnuAbout_Click)
+        menu.addSeparator()
+        self.mnuWebsite = menu.addAction("&Website")
+        self.mnuWebsite.triggered.connect(self.mnuWebsite_Click)
+        self.update_release = None
+        self.mnuUpdate = None
+        if not is_dev():                                                 # a development version is made from the source: no AppImage to update
+            self.mnuUpdate = menu.addAction("&Update...")
+            self.mnuUpdate.setEnabled(False)
+            self.mnuUpdate.triggered.connect(self.mnuUpdate_Click)
+            if self.options.get("update_check", "on") != "off" and not os.environ.get("MEDIAMAKER_NO_UPDATE_CHECK"):
+                QtCore.QTimer.singleShot(1500, self.start_update_check)           # (when the window is there; the check runs in the background)
+
+    def start_update_check(self, fetch=None) -> None:
+        """Asks the website in the background whether a newer AppImage exists; Help > Update... is switched on if so. Every failure is silent."""
+        worker = UpdateWorker(VERSION, fetch or updatecheck.default_fetch)
+        worker.found.connect(self.update_found)
+        self._update_worker = worker
+        worker.start()
+
+    def update_found(self, release) -> None:
+        self.update_release = release if isinstance(release, dict) else None
+        if self.mnuUpdate is not None and self.update_release:
+            self.mnuUpdate.setEnabled(True)
+            self.mnuUpdate.setText(f"&Update... (version {self.update_release['version']})")
+
+    def mnuWebsite_Click(self):
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(updatecheck.WEBSITE))
+
+    def mnuUpdate_Click(self):
+        if self.update_release:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(self.update_release["url"]))
 
     def mnuReadme_Click(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "README.md")
@@ -1693,7 +2092,7 @@ class frmMain(frmMainBase):
             return
         self.start_external(command, lambda rc, err: self.msg(f"The terminal could not be started ({command[0]}): {err or rc}\n\nRun the script yourself:\nbash {script}") if rc == -1 else None)
 
-    # ------------------------------------------------------------------ Chapters (Edit => Chapters; module chapters.py, dialog chapters_dialog.py)
+    # ------------------------------------------------------------------ Chapters (File => Chapters; module chapters.py, dialog chapters_dialog.py)
     def chapters_path(self) -> str:
         """The chapters file lies next to the INI file (MediaMaker.chapters)."""
         return os.path.splitext(self.settings.path)[0] + ".chapters"
@@ -1721,7 +2120,7 @@ class frmMain(frmMainBase):
         self.remove_chapters_file()
         if warn:
             self.msg("Attention: the segments were changed (deleted, moved, loaded again or given other cut points), so the chapters no longer fit them. "
-                     "The chapters were deleted; use Edit => Chapters to make new ones.")
+                     "The chapters were deleted; use File => Chapters to make new ones.")
         return True
 
     def batch_chapter_titles(self) -> Optional[list]:
@@ -1742,7 +2141,7 @@ class frmMain(frmMainBase):
         dialog.exec()
 
     def mnuChapters_Click(self):
-        """Edit => Chapters: one chapter per segment; a style gives them names, the names can be edited (see chapters_dialog.py)."""
+        """File => Chapters: one chapter per segment; a style gives them names, the names can be edited (see chapters_dialog.py)."""
         if not self.segments:
             self.msg("There are no segments in the list.")
             return
@@ -1999,8 +2398,14 @@ class frmMain(frmMainBase):
         self.mouse_shift = bool(shift & 1)                             # VB6: MouseShift = Shift = 1
 
     def delogo_area(self) -> tuple:
-        """(left, top, width, height) of the preview area: the rectangle is placed inside it, its coordinates are fractions of it."""
+        """(left, top, width, height) of the PICTURE in the preview area: the red bands of the cropping and the rectangle of the logo are placed inside it, their coordinates
+        are fractions of it. The picture has the display format of the file (a 4:3 DVD is shown as 4:3 in the 16:9 area, with black bands left and right, see
+        player.fit_rect); these bands are not part of the picture, a margin of 14 source pixels must not be measured against them."""
         v = self.VLC.geometry()
+        num, _, den = str(getattr(self.player, "aspect", "") or "").partition(":")
+        if num.isdigit() and den.isdigit():
+            x, y, w, h = fit_rect(v.width(), v.height(), (int(num), int(den)))
+            return v.x() + x, v.y() + y, w, h
         return v.x(), v.y(), v.width(), v.height()
 
     def delogo_fractions(self) -> str:
@@ -2243,19 +2648,48 @@ class frmMain(frmMainBase):
                      "pictures from the video, the end of the debug log and an unchanged piece of the recording (about a minute of the video, with picture and sound).\n\n"
                      "Look at the contents (README.txt in the package says what is in it) before you send it to anybody, and remove what should stay private.")
 
+    # ------------------------------------------------------------------ The menus (arranged here; the form from the VB6 IDE has File, Edit and Deploy)
+    MENU_LAYOUT = (
+        ("&File", "mnuFile", ("mnuOpen", "mnuClose", "mnuDelete", None, "mnuInfo", "mnuChapters", None, "mnuSaveMP4", "mnuSaveAVI", "mnuCancel", None, "mnuBatch", "mnuImport", None,
+                              "mnuBackupSession", "mnuRestoreSession", "mnuDeleteSession", None, "mnuExit")),
+        ("&Edit", "mnuEdit", ("mnuReuse", "mnuAutoCrop", None, "mnuMediaInfo", "mnuCutPoints", "mnuDeDup", None, "mnuNext", "mnuEnd")),
+        ("&Config", "mnuConfig", ("mnuProfile", "mnuLoadProfile", "mnuSaveProfile", None, "mnuCopyMode", "mnuCalcVideo", "mnuCalcAudio", None, "mnuOptions")),
+        ("&Deploy", "mnuDeploy", ()),                                  # only in the development version: the entry Create debug package is added by add_debug_menu
+    )
+
+    def arrange_menus(self) -> None:
+        """File: files, the list, saving, sessions. Edit: only what works on the selected segment (or on its picture). Config: profile, options. Deploy: development version only.
+        The entries (QActions of the form, with their shortcuts and handlers) are put into new menus; the menus of the form are taken off the bar. Without a development version
+        there is no menu Deploy (self.mnuDeploy is None)."""
+        bar = self.menuBar()
+        self._form_menus = (self.mnuFile, self.mnuEdit, self.mnuDeploy)            # (they stay alive: the submenu Load profile was made by the first of them)
+        for old in self._form_menus:
+            bar.removeAction(old.menuAction())
+        self.mnuDeploy = None
+        for title, attribute, names in self.MENU_LAYOUT:
+            if attribute == "mnuDeploy" and not is_dev():
+                continue
+            menu = bar.addMenu(title)
+            setattr(self, attribute, menu)
+            for name in names:
+                if name is None:
+                    menu.addSeparator()
+                elif hasattr(self, name):
+                    entry = getattr(self, name)
+                    menu.addMenu(entry) if isinstance(entry, QtWidgets.QMenu) else menu.addAction(entry)
+
     def add_debug_menu(self) -> None:
         """The debug package has a key that is not shown in a menu (DEBUG_SHORTCUT). The development version has the menu Deploy with the entry as well (if the form has an
-        item mnuDebug of its own, designed in VB6, that one is used); the public version does not show the menu Deploy at all."""
-        if not hasattr(self, "mnuDebug"):
-            self.mnuDebug = QtGui.QAction("Create debug package", self)
+        item mnuDebug of its own, designed in VB6, that one is used); the public version does not have the menu Deploy at all."""
+        if self.mnuDeploy is not None:
+            if not hasattr(self, "mnuDebug"):
+                self.mnuDebug = QtGui.QAction("Create debug package", self)
+                self.mnuDebug.triggered.connect(lambda *_: self.mnuDebug_Click())
             self.mnuDeploy.addAction(self.mnuDebug)
-            self.mnuDebug.triggered.connect(lambda *_: self.mnuDebug_Click())
         self.actDebugKey = QtGui.QAction("Create debug package", self)           # the key works while the window is active, without a menu
         self.actDebugKey.setShortcut(QtGui.QKeySequence(self.DEBUG_SHORTCUT))
         self.actDebugKey.triggered.connect(lambda *_: self.mnuDebug_Click())
         self.addAction(self.actDebugKey)
-        if not is_dev():
-            self.mnuDeploy.menuAction().setVisible(False)
 
     def mnuDebug_Click(self):
         """Collects what is needed to understand a wrong search or cut of the selected segment in the folder `debug/<time>` next to the INI file
@@ -2794,20 +3228,36 @@ class frmMain(frmMainBase):
             self.msg(f"Source file not found: {missing[0]}")
             return
 
+        self._read_speed = None                                           # (measured again: the clip may come from another drive than the last save)
+
         def work(cancel):
             res = None
             note, report = getattr(cancel, "note", None), getattr(cancel, "fraction", None)
+            estimate = self.cutpoint_estimate(job) if getattr(cancel, "phase", None) else None       # the bar then goes by the estimate (see phases.py)
+            if estimate:
+                cancel.estimate({"label": "Creating preview", "phases": estimate["phases"]})
+            started = time.monotonic()
             folder = tempfile.mkdtemp(prefix="mediamaker_cutpoint_")        # the masks of the RemoveLogo filter (removelogoNN.png), as in Save As
             try:
-                if note:
+                if note and not estimate:
                     note("making the masks")                                # the steps: the masks (5 %), the clip (up to 100 %)
-                if report:
+                if report and not estimate:
                     report(0.05)
                 write_masks(job.segments, folder)
                 # the note in the picture only when the filters are switched off; without it if drawtext fails
                 notes = ([self.CUTPOINT_NOTE] if not self.cutpoint_filters_on() and ffmpeg_cmd.has_filter("drawtext") else []) + [""]
+                reached: list = []
 
                 def cut_progress(p) -> None:
+                    if estimate:
+                        if p.percent > 0:                                   # the first pictures of the clip: ffmpeg has run through the film up to the cuts
+                            if not reached:
+                                reached.append(time.monotonic() - started)
+                                if reached[0] > 3 and estimate["film"] > 0:
+                                    self._seek_rate = estimate["film"] / reached[0]        # (the estimate for the next clip)
+                                debug_log(f"cut point: the cuts reached after {reached[0]:.1f} s (estimated {estimate['phases'][0][1]:.1f} s)")
+                            cancel.phase("clip", p.percent / 100.0, getattr(p, "eta", None))
+                        return
                     if note:
                         note(f"making the clip, {p.percent:.0f} %")
                     if report:
@@ -2824,6 +3274,25 @@ class frmMain(frmMainBase):
             raise RuntimeError(f"ffmpeg reported an error (code {res.returncode}):\n{res.errors}")
         self._run_job(work, "Creating preview", lambda rc: self.cutpoint_ready(out))
         self.lvwSegments.setFocus()
+
+    def cutpoint_estimate(self, job: Job) -> Optional[dict]:
+        """How long the clip around a cut takes, in two phases: until ffmpeg has reached the cuts (DVD mode: it has no -ss and runs through the film from its beginning, reading and decoding
+        everything before the cut, for both segments; otherwise a jump) and the clip itself. The filters (crop, delogo, scale) come after the cut and cost next to nothing: the option
+        cutpoint_filters makes no difference to the time. No Qt (it runs in the thread of the job). None if the reading speed cannot be found out."""
+        files = list(dict.fromkeys(resolve_source(f) for s in job.segments for f in dvd.files_of(s.path)))
+        speed = self.read_speed(files)
+        if not speed:
+            return None
+        film, seek = 0.0, phases.SEEK_SECONDS
+        if dvd.is_dvd_structure([s.path for s in job.segments]):
+            read = 0.0
+            for s in dvd.effective_segments(job.segments, resolve_source):
+                film += max(0, s.start) / float(s.fps)
+                size = sum(os.path.getsize(resolve_source(f)) for f in dvd.files_of(s.path) if os.path.exists(resolve_source(f)))
+                read += size * min(1.0, max(0, s.start) / max(s.total_frames, 1)) / speed
+            seek = max(read, film / (self._seek_rate or phases.DECODE_RATIO), phases.SEEK_SECONDS)
+        clip = max(1.0, phases.saving_seconds(total_seconds(job), self._encode_ratio))
+        return {"phases": [("seek", seek), ("clip", clip)], "film": film}
 
     def cutpoint_ready(self, path: str) -> None:
         """The clip exists: it is shown in the internal viewer (picture by picture, or played with sound)."""
@@ -3019,6 +3488,8 @@ class frmMain(frmMainBase):
         self._search_picture_frame = None
         worker.progress.connect(self.action_note)
         worker.fraction.connect(self.action_fraction)
+        worker.estimate.connect(self.job_estimated)
+        worker.phase.connect(self.job_phase)
         worker.done.connect(lambda result: (self.end_action(), self.pictures_over(keep=self._search_picture_frame is not None and self.player.supports_images),
                                             self.release_preview(False), on_done(result)))
         worker.failed.connect(lambda text: (self.end_action(), self.pictures_over(), self.release_preview(True), self.msg(f"{message} failed: {text}")))
@@ -3032,7 +3503,7 @@ class frmMain(frmMainBase):
     def action_running(self) -> bool:
         return self._action is not None
 
-    def begin_action(self, message: str, cancel, block=False, text: Optional[str] = None) -> bool:
+    def begin_action(self, message: str, cancel, block=False, text: Optional[str] = None, percent: float = 1.0) -> bool:
         """An action starts whose progress the bar shows (the save, the searches, auto crop, dedup, the clip around a cut, the debug package). Only one at a time: if another
         one is running it is said and False returned. `cancel` is called by the button cmdCancelButton (Ctrl+C). block: True or "all" = the window cannot be used meanwhile
         (the jobs, as the modal wait window did before), "edit" = only what changes the segments or the markers cannot be used (the save: looking at the pictures stays
@@ -3041,11 +3512,11 @@ class frmMain(frmMainBase):
             self.msg("Another action is still running. Wait until it has ended, or cancel it with the red button (Ctrl+C).")
             return False
         level = "all" if block is True else block
-        self._action = {"message": message, "cancel": cancel, "percent": 1.0, "block": level, "text": text or f"{message}..."}
+        self._action = {"message": message, "cancel": cancel, "percent": percent, "block": level, "text": text or f"{message}..."}
         self.set_cancel_enabled(True)
         if level:
             self.block_ui(True, level)
-        self.bar(1, self._action["text"])
+        self.bar(percent, self._action["text"])
         return True
 
     def action_note(self, text: str) -> None:
@@ -3064,16 +3535,20 @@ class frmMain(frmMainBase):
             a["percent"] = max(a["percent"], 100.0 * value)
             self.bar(a["percent"], a["text"])
 
-    def end_action(self) -> None:
+    def end_action(self, keep_bar: bool = False) -> None:
+        """keep_bar: the next action follows at once (preparing the job, then saving) and the bar goes on where it was, instead of dropping to 0 in between."""
+        self._job_plan = None
         a, self._action = self._action, None
+        self.end_timed()
         if a is None:
             return
         if a["block"]:
             self.block_ui(False)
         self.set_cancel_enabled(False)
-        self.bar(0, "")
+        if not keep_bar:
+            self.bar(0, "")
 
-    ALLOWED_WHILE_SAVING = ("mnuExit", "mnuInfo", "mnuMediaInfo", "mnuReadme", "mnuAbout")           # menu entries that do not change the segments: they stay usable while a file is saved
+    ALLOWED_WHILE_SAVING = ("mnuExit", "mnuInfo", "mnuMediaInfo", "mnuReadme", "mnuAbout", "mnuWebsite", "mnuUpdate")           # menu entries that do not change the segments: they stay usable while a file is saved
 
     def edit_controls(self) -> list:
         """What changes the segments or their markers: the middle buttons (remove, move, clear the list, duplicate, reuse, DeLogo), set marker A / B and reset the markers, and
@@ -3441,8 +3916,8 @@ def main(argv=None) -> int:
     choices = startup_choices(settings)
     # Harmless messages from libraries (e.g. "Failed to open VDPAU backend libvdpau_nvidia.so" on computers without an
     # NVIDIA card) are not shown. More texts: the option hide_messages (Text1|Text2) or the environment variable
-    # MEDIAMAKER_HIDE; switch off completely with MEDIAMAKER_NO_FILTER=1.
-    if not os.environ.get("MEDIAMAKER_NO_FILTER"):
+    # MEDIAMAKER_HIDE; switch off completely with MEDIAMAKER_NO_FILTER=1 (also off with MEDIAMAKER_DEBUG=1, see stderr_filter_wanted).
+    if stderr_filter_wanted(os.environ):
         import stderrfilter
         extra = choices["hide_messages"] + os.environ.get("MEDIAMAKER_HIDE", "").split("|")
         stderrfilter.install([p for p in extra if p])
@@ -3454,6 +3929,15 @@ def main(argv=None) -> int:
     if player_kind == "embed" and sys.platform.startswith("linux"):
         os.environ.setdefault("QT_QPA_PLATFORM", "xcb")             # libvlc draws into an X11 window (XWayland)
     app = QtWidgets.QApplication(argv)
+    lock = InstanceLock(os.path.splitext(ini)[0] + ".lock")
+    if not lock.acquire():                                          # (like app.PrevInstance in VB6: the segment list, chapters and settings exist once)
+        pid = lock.holder()
+        QtWidgets.QMessageBox.warning(None, "MediaMaker", "MediaMaker is already running" + (f" (process {pid})" if pid else "") + " with this configuration folder.\n\n"
+                                      f"{os.path.dirname(ini)}\n\nOnly one instance may change the segment list, the chapters and the settings. Close the other one first.")
+        return 1
+    app._instance_lock = lock                                       # (held until the program ends)
+    protect_none_refcount()                                         # (see there: PySide6 takes the count of None down until Python aborts)
+    none_watch = None
     vbqt.apply_light_theme(app)
     from player import debug_log, MemoryVlcPlayer, VlcPlayer
     project = os.path.splitext(ini)[0] + ".json"
@@ -3465,6 +3949,8 @@ def main(argv=None) -> int:
     player = (VlcPlayer if player_kind == "embed" else MemoryVlcPlayer)(choices["vlc_args"])
     app.aboutToQuit.connect(player.shutdown)                        # also when quitting without closing the window
     window = frmMain(settings, player, project, fresh=bool(files))
+    if os.environ.get("MEDIAMAKER_DEBUG"):                          # (kept alive by this variable)
+        none_watch = watch_none_refcount(app, status=getattr(player, "frame_stats", None))
     window.show()
     window.ask_first_profile()                                      # (only asks when no profile is active)
     for f in files:
@@ -3472,6 +3958,70 @@ def main(argv=None) -> int:
     code = app.exec()
     player.shutdown()                                               # (calling it several times is harmless)
     return code
+
+
+def protect_none_refcount(obj=None, bump: int = 1 << 40, version_info=None) -> bool:
+    """Emergency measure against "Fatal Python error: none_dealloc: deallocating None" (seen with the PySide6 of the AppImage on Python 3.10): the reference count of None
+    falls with every call of a Python method that Qt calls (paintEvent, drawControl, ...: -200 per second in the debug log) until it is 0 and Python aborts. The cause is
+    in PySide6, not here. None is never freed, so its count is raised by a number that lasts for years. From Python 3.12 None is immortal (nothing to do). True if done.
+    The write is checked (the count must have risen by `bump`) and undone if it did not work as expected (another build of Python)."""
+    import ctypes
+    if (sys.version_info if version_info is None else version_info) >= (3, 12):
+        return False
+    try:
+        counter = ctypes.c_ssize_t.from_address(id(obj))
+        before = sys.getrefcount(obj)
+        counter.value += bump
+        if sys.getrefcount(obj) - before != bump:
+            counter.value -= bump
+            return False
+        return True
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
+def versions_text() -> str:
+    """Python, PySide6 and Qt in use (for the debug log: crashes depend on them, e.g. the count of None that falls with some PySide6 on Python 3.10)."""
+    try:
+        import PySide6
+        from PySide6 import QtCore
+        return f"Python {sys.version.split()[0]}, PySide6 {getattr(PySide6, '__version__', '?')}, Qt {QtCore.qVersion()}"
+    except Exception as e:                                          # only a line of the log
+        return f"Python {sys.version.split()[0]} (PySide6: {e!r})"
+
+
+def watch_none_refcount(parent, interval_ms: int = 5000, status=None):
+    """Debug mode: writes the reference count of None into the log every few seconds. It is huge (some 10 000); a program that takes a reference too many in a place that
+    runs all the time (a callback of Qt or VLC) lets it fall until Python aborts ("none_dealloc: deallocating None"). The log shows how fast it falls and what
+    the program was doing then."""
+    from PySide6 import QtCore
+    from player import debug_log
+    state = {"last": sys.getrefcount(None), "status": None}
+
+    def tick():
+        if status is not None:                                       # (e.g. the counters of the pictures: only when something changed)
+            text = status()
+            if text and text != state["status"]:
+                debug_log(text)
+                state["status"] = text
+        now = sys.getrefcount(None)
+        if now != state["last"]:
+            debug_log(f"refcount(None) = {now} ({now - state['last']:+d} in {interval_ms / 1000:g} s)")
+            state["last"] = now
+    timer = QtCore.QTimer(parent)
+    timer.setInterval(interval_ms)
+    timer.timeout.connect(tick)
+    timer.start()
+    debug_log(versions_text())
+    debug_log(f"refcount(None) = {state['last']} (start)")
+    return timer
+
+
+def stderr_filter_wanted(environ=None) -> bool:
+    """The filter takes over the error output (a pipe). The message of a fatal Python error ("Fatal Python error: ...", written by Python itself to file number 2) is lost
+    in it when the program aborts right after it. So it is off with MEDIAMAKER_NO_FILTER=1 and also in the debug mode (MEDIAMAKER_DEBUG=1): whoever looks for a crash sees the message."""
+    environ = os.environ if environ is None else environ
+    return not environ.get("MEDIAMAKER_NO_FILTER") and not environ.get("MEDIAMAKER_DEBUG")
 
 
 def restore_library_path(environ=None, frozen: Optional[bool] = None) -> None:

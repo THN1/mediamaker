@@ -242,6 +242,8 @@ class SeekWorker(QtCore.QThread):
     done = QtCore.Signal(int)                       # frame found
     failed = QtCore.Signal(str)
     progress = QtCore.Signal(str)                   # intermediate result: the text after the name of the job in the progress bar
+    estimate = QtCore.Signal(object)                # what the job expects to take (seconds, or a dict of seconds per phase): the program then shows the bar by the time that has passed
+    phase = QtCore.Signal(str, float, object)       # (key of a phase of the estimate, how far it has got 0 to 1, remaining seconds or None): the program stops the timer and shows it
     fraction = QtCore.Signal(float)                 # how far the job has got, 0 to 1 (the percentage of the progress bar)
     picture = QtCore.Signal(int, object)            # a picture that the search has read (frame, rgb array) while the step width is at least PICTURE_MIN_STEP
 
@@ -268,6 +270,12 @@ class SeekWorker(QtCore.QThread):
 
             def fraction(self, value: float) -> None:
                 worker.fraction.emit(float(max(0.0, min(1.0, value))))
+
+            def estimate(self, value) -> None:
+                worker.estimate.emit(value)
+
+            def phase(self, key: str, fraction: float, eta=None) -> None:
+                worker.phase.emit(str(key), float(max(0.0, min(1.0, fraction))), eta)
 
             def picture(self, frame: int, img, step: int) -> None:
                 if step >= PICTURE_MIN_STEP:

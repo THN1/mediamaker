@@ -25,6 +25,8 @@ PART = re.compile(r"^(?P<stem>.*VTS_\d\d_)(?P<part>\d+)\.vob$", re.IGNORECASE)
 # ffprobe looks at the beginning of a file only for as long as its defaults allow (5 MB, 5 s of the stream); a subtitle track that does not show up before the first dialogue
 # would be missing in the dialog. A DVD part is up to 1 GB: look at the first 100 MB, about the first minutes of the film.
 PROBE_ARGS = ("-analyzeduration", "100M", "-probesize", "100M")
+PROBE_ARGS_LONG = ("-analyzeduration", "400M", "-probesize", "400M")          # for a file whose sound shows up even later (VTS_08_1 of a disc)
+MAX_VIDEO_KBIT = 15000                                                       # a DVD has 9800 kbit/s at most for everything; more is a wrong calculation
 
 
 def split(path: str) -> Optional[tuple]:
@@ -44,6 +46,11 @@ def is_dvd_structure(paths: list) -> bool:
             return False
         stems.add(parts[0].lower())
     return len(stems) == 1
+
+
+def all_vob(paths: list) -> bool:
+    """Are all of these files VOB files of a DVD (VTS_nn_k.VOB), of one title set or of several? Their time stamps jump (a new cell), so they are cut by counting (ffmpeg_cmd: relative)."""
+    return bool(paths) and all(split(p) is not None for p in paths)
 
 
 def title_set(path: str) -> str:

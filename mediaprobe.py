@@ -55,6 +55,7 @@ class AudioInfo:
     sample_rate: int
     bitrate: int                    # bit/s, 0 = unknown
     language: str = ""
+    stream_id: str = ""             # e.g. 0x82 (VOB files: the same in every probe, the index is not)
 
 
 @dataclass
@@ -354,8 +355,8 @@ def first_frame_number(path: str, fps, ffprobe: str = "ffprobe", packets: int = 
     return max(0, floor((float(pts) - float(container)) * float(fps) + 1e-3))
 
 
-def probe(path: str, ffprobe: str = "ffprobe", exact_frames: bool = True) -> MediaInfo:
-    data = _run_ffprobe(["-show_format", "-show_streams", path], ffprobe)
+def probe(path: str, ffprobe: str = "ffprobe", exact_frames: bool = True, probe_args: tuple = ()) -> MediaInfo:
+    data = _run_ffprobe([*probe_args, "-show_format", "-show_streams", path], ffprobe)
     fmt = data.get("format", {})
     streams = data.get("streams", [])
     warnings: list[str] = []
@@ -399,7 +400,7 @@ def probe(path: str, ffprobe: str = "ffprobe", exact_frames: bool = True) -> Med
     audio = [AudioInfo(index=s["index"], codec=s.get("codec_name", ""),
                        channels=_int(s.get("channels")), sample_rate=_int(s.get("sample_rate")),
                        bitrate=_int(s.get("bit_rate")),
-                       language=s.get("tags", {}).get("language", ""))
+                       language=s.get("tags", {}).get("language", ""), stream_id=str(s.get("id", "")).lower())
              for s in streams if s.get("codec_type") == "audio"]
 
     # --- video bit rate: stream > container minus audio, minus overhead ------------
