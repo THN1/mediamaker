@@ -30,16 +30,16 @@ class SessionDialog(QtWidgets.QDialog):
         layout.addWidget(self.list, 1)
         if not multi:
             self.list.itemDoubleClicked.connect(lambda item: self.accept())       # a double click on the wanted session is OK (not for deleting)
-        self.chkList = self.chkIni = self.chkChapters = None
+        self.chkList = self.chkSettings = self.chkChapters = None
         if with_parts:
             self.chkList = QtWidgets.QCheckBox("Segment list")
-            self.chkIni = QtWidgets.QCheckBox("Settings (INI file: profiles, options, tool paths)")
+            self.chkSettings = QtWidgets.QCheckBox("Settings (profiles, options, tool paths)")
             self.chkChapters = QtWidgets.QCheckBox("Chapters (if the session has them; they only fit the segment list of the session)")
             self.chkList.setChecked(True)
-            self.chkIni.setChecked(True)
+            self.chkSettings.setChecked(True)
             self.chkChapters.setChecked(True)
             layout.addWidget(self.chkList)
-            layout.addWidget(self.chkIni)
+            layout.addWidget(self.chkSettings)
             layout.addWidget(self.chkChapters)
         self.chkBackup = None
         if with_backup:
@@ -64,8 +64,8 @@ class SessionDialog(QtWidgets.QDialog):
 
     def parts(self) -> tuple:
         if self.chkList is None:
-            return ("ini", "list")
-        return tuple(name for name, box in (("list", self.chkList), ("ini", self.chkIni), ("chapters", self.chkChapters)) if box.isChecked())
+            return ("settings", "list")
+        return tuple(name for name, box in (("list", self.chkList), ("settings", self.chkSettings), ("chapters", self.chkChapters)) if box.isChecked())
 
 
 def choose_sessions(parent, title: str, prompt: str, infos: list, multi: bool = False, with_parts: bool = False, with_backup: bool = False,

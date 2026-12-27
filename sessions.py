@@ -1,16 +1,18 @@
 """Sessions: a snapshot of the work (the segment list and the settings) that can be restored later.
 
 VB6 copied the files into a folder named with the time and pushed it into a 7-Zip archive. Here every session is a small zip file of its own
-(standard library, no extra program) in the folder `sessions` next to the INI file:
+(standard library, no extra program) in the folder `sessions` next to the settings file:
 
     2026.10.25_14-03-12.zip
-        MediaMaker.ini      the settings (profiles, options, tool paths ...)
-        MediaMaker.json     the segment list (the masks of the logo filters are part of it)
+        settings.json       the settings (profiles, options, tool paths ...), the file mediamaker.json
+        segments.json       the segment list (the masks of the logo filters are part of it), the file segments.json
         MediaMaker.chapters the chapters for ffmpeg, if there were any (only valid for this segment list)
         session.json        what the session is: time, note, number of segments, their titles, program version, whether copy mode was on
 
 One file per session means: nothing is rewritten when a session is added, deleting a session is deleting a file, a session can be copied or sent
 by mail, any archive program opens it, and a damaged session does not harm the others. The name is the time (as in VB6), so the list is sorted by time.
+
+Sessions of the versions up to 1.1 (MediaMaker.ini and MediaMaker.json in the zip) can still be restored: the INI file is converted (legacy_ini.py).
 """
 from __future__ import annotations
 
@@ -24,10 +26,12 @@ from typing import Optional
 FORMAT = "mediamaker-session"
 EXTENSION = ".zip"
 MANIFEST = "session.json"
-INI_NAME = "MediaMaker.ini"
-LIST_NAME = "MediaMaker.json"
+SETTINGS_NAME = "settings.json"
+LIST_NAME = "segments.json"
 CHAPTERS_NAME = "MediaMaker.chapters"
-PARTS = {"ini": INI_NAME, "list": LIST_NAME, "chapters": CHAPTERS_NAME}
+OLD_INI_NAME = "MediaMaker.ini"                  # sessions of the versions up to 1.1
+OLD_LIST_NAME = "MediaMaker.json"
+PARTS = {"settings": SETTINGS_NAME, "list": LIST_NAME, "chapters": CHAPTERS_NAME}
 
 
 class SessionError(Exception):
@@ -44,7 +48,7 @@ class SessionInfo:
     titles: list = field(default_factory=list)
     program: str = ""
     size: int = 0
-    has_ini: bool = False
+    has_settings: bool = False
     has_list: bool = False
     has_chapters: bool = False
     copy_mode: bool = False          # copy mode was switched on when the session was saved
@@ -62,8 +66,8 @@ class SessionInfo:
         return f"{when}  {what}" + ("  [copy mode]" if self.copy_mode else "") + (f"  - {self.note}" if self.note else "")
 
 
-def default_directory(ini_path: str) -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(ini_path)), "sessions")
+def default_directory(settings_path: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(settings_path)), "sessions")
 
 
 def new_stamp(now: Optional[datetime.datetime] = None) -> str:
@@ -84,7 +88,9 @@ def read_info(path: str) -> SessionInfo:
     try:
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
-            info.has_ini, info.has_list, info.has_chapters = INI_NAME in names, LIST_NAME in names, CHAPTERS_NAME in names
+            info.has_settings = SETTINGS_NAME in names or OLD_INI_NAME in names
+            info.has_list = LIST_NAME in names or OLD_LIST_NAME in names
+            info.has_chapters = CHAPTERS_NAME in names
             if MANIFEST in names:
                 data = json.loads(z.read(MANIFEST).decode("utf-8"))
                 if data.get("format") != FORMAT:
@@ -96,7 +102,7 @@ def read_info(path: str) -> SessionInfo:
                 info.program = data.get("program", "")
                 info.copy_mode = bool(data.get("copy_mode", False))
                 info.tracks = {k: str(v) for k, v in dict(data.get("tracks") or {}).items()}
-            elif not (info.has_ini or info.has_list):
+            elif not (info.has_settings or info.has_list):
                 raise SessionError("no files of a session")
     except (zipfile.BadZipFile, OSError, ValueError, SessionError):
         info.ok = False
@@ -111,7 +117,7 @@ def list_sessions(directory: str) -> list[SessionInfo]:
     return [read_info(os.path.join(directory, f)) for f in sorted(files, reverse=True)]
 
 
-def create_session(directory: str, ini_path: str, list_path: str, segments: list, note: str = "", program: str = "",
+def create_session(directory: str, settings_path: str, list_path: str, segments: list, note: str = "", program: str = "",
                    now: Optional[datetime.datetime] = None, chapters_path: str = "", copy_mode: bool = False, tracks: Optional[dict] = None) -> SessionInfo:
     """Writes a new session file (first under a temporary name, so that a failure leaves no half file) and returns its information."""
     os.makedirs(directory, exist_ok=True)
@@ -124,11 +130,11 @@ def create_session(directory: str, ini_path: str, list_path: str, segments: list
     manifest = {"format": FORMAT, "version": 1, "created": (now or datetime.datetime.now()).isoformat(timespec="seconds"),
                 "note": " ".join(note.split()), "program": program, "segments": len(segments),
                 "titles": [s.name for s in segments], "copy_mode": bool(copy_mode), "tracks": dict(tracks or {}),
-                "files": [n for n, p in ((INI_NAME, ini_path), (LIST_NAME, list_path), (CHAPTERS_NAME, chapters_path)) if p and os.path.exists(p)]}
+                "files": [n for n, p in ((SETTINGS_NAME, settings_path), (LIST_NAME, list_path), (CHAPTERS_NAME, chapters_path)) if p and os.path.exists(p)]}
     part = path + ".part"
     try:
         with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
-            for arcname, source in ((INI_NAME, ini_path), (LIST_NAME, list_path), (CHAPTERS_NAME, chapters_path)):
+            for arcname, source in ((SETTINGS_NAME, settings_path), (LIST_NAME, list_path), (CHAPTERS_NAME, chapters_path)):
                 if source and os.path.exists(source):
                     z.write(source, arcname)
             z.writestr(MANIFEST, json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -139,38 +145,56 @@ def create_session(directory: str, ini_path: str, list_path: str, segments: list
     return read_info(path)
 
 
-def restore_session(info: SessionInfo, ini_path: str, list_path: str, parts: tuple = ("ini", "list"), chapters_path: str = "") -> list[str]:
+def restore_session(info: SessionInfo, settings_path: str, list_path: str, parts: tuple = ("settings", "list"), chapters_path: str = "") -> list[str]:
     """Puts the files of the session back (each one replaced in one step). Returns the names of the restored files. The part "chapters" is
-    restored if the session has chapters (it is no error if it has none).
+    restored if the session has chapters (it is no error if it has none). A session of the versions up to 1.1 has MediaMaker.ini (converted into the
+    new settings file) and MediaMaker.json (the segment list).
 
     Everything is read and checked first (zip intact, the list is a MediaMaker list), only then something is written."""
-    wanted = [PARTS[p] for p in parts if p != "chapters" or (info.has_chapters and chapters_path)]
-    targets = {INI_NAME: ini_path, LIST_NAME: list_path, CHAPTERS_NAME: chapters_path}
+    wanted = [p for p in parts if p != "chapters" or (info.has_chapters and chapters_path)]
+    targets = {"settings": settings_path, "list": list_path, "chapters": chapters_path}
     try:
         with zipfile.ZipFile(info.path) as z:
             bad = z.testzip()
             if bad:
                 raise SessionError(f"The session is damaged ({bad}).")
+            names = z.namelist()
             data = {}
-            for name in wanted:
-                if name not in z.namelist():
-                    raise SessionError(f"The session has no {name}.")
-                data[name] = z.read(name)
+            for part in wanted:
+                if part == "settings":
+                    name = SETTINGS_NAME if SETTINGS_NAME in names else OLD_INI_NAME
+                elif part == "list":
+                    name = LIST_NAME if LIST_NAME in names else OLD_LIST_NAME
+                else:
+                    name = CHAPTERS_NAME
+                if name not in names:
+                    raise SessionError(f"The session has no {PARTS[part]}.")
+                content = z.read(name)
+                if part == "settings" and name == OLD_INI_NAME:
+                    import legacy_ini
+                    content = legacy_ini.ini_to_json_text(content)
+                data[part] = content
     except (zipfile.BadZipFile, OSError) as e:
         raise SessionError(f"The session cannot be read: {e}") from e
-    if LIST_NAME in data:
+    if "list" in data:
         try:
-            if json.loads(data[LIST_NAME].decode("utf-8")).get("format") != "mediamaker-segments":
+            if json.loads(data["list"].decode("utf-8")).get("format") != "mediamaker-segments":
                 raise ValueError
         except ValueError as e:
             raise SessionError("The segment list in the session is not a MediaMaker list.") from e
-    for name, content in data.items():
-        target = targets[name]
-        part = target + ".part"
-        with open(part, "wb") as f:
+    if "settings" in data:
+        try:
+            if json.loads(data["settings"].decode("utf-8")).get("format") != "mediamaker-settings":
+                raise ValueError
+        except ValueError as e:
+            raise SessionError("The settings in the session are not MediaMaker settings.") from e
+    for part, content in data.items():
+        target = targets[part]
+        tmp = target + ".part"
+        with open(tmp, "wb") as f:
             f.write(content)
-        os.replace(part, target)
-    return list(data)
+        os.replace(tmp, target)
+    return [PARTS[p] for p in data]
 
 
 def delete_session(info: SessionInfo) -> None:

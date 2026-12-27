@@ -252,6 +252,7 @@ class FakePlayer(Player):
 
 
 class VlcPlayer(Player):
+    SHUTDOWN_WAIT = 3.0                                         # seconds VLC gets to stop when the program ends
     """Playback with libvlc (python-vlc). Under Linux it draws into an X11 window (under Wayland via
         XWayland, i.e. with QT_QPA_PLATFORM=xcb)."""
 
@@ -263,7 +264,7 @@ class VlcPlayer(Player):
         self._vlc = vlc
         # Hardware decoding off: when jumping in the paused state the preview got stuck after about 20 frames
         # (the supply of hardware surfaces is limited). Software decoding is enough for SD/HD television recordings.
-        # More arguments: entry vlc_args= in the section [settings] of the INI file (permanent) or environment variable
+        # More arguments: option vlc_args of the settings file (permanent) or environment variable
         # MEDIAMAKER_VLC_ARGS (for experiments), e.g. "--vout=xcb_x11". Later specifications override earlier ones.
         args = (["--quiet", "--no-video-title-show", "--avcodec-hw=none"] + shlex.split(extra_args)
                 + shlex.split(os.environ.get("MEDIAMAKER_VLC_ARGS", "")))
@@ -273,6 +274,7 @@ class VlcPlayer(Player):
         self._awaiting_position: Optional[int] = None         # still picture is requested, VLC is not there yet
         self._path: Optional[str] = None
         self._closed = False
+        self.stuck = False                                      # shutdown: VLC did not stop in time
         self._throttle = SeekThrottle(self._do_seek)
         self._widget = None                                     # window of the video output (for a new media player)
         self._progress = 0                                      # counts what VLC reports (events, pictures): the watchdog looks at it
@@ -377,11 +379,23 @@ class VlcPlayer(Player):
             events = self.mp.event_manager()
             for event_type in self._event_types:
                 events.event_detach(event_type)
-            self.mp.stop()
-            self.mp.release()
-            self.instance.release()
         except Exception as e:                                  # never fail with an error during shutdown
             debug_log(f"Error during shutdown: {e}")
+
+        def release() -> None:
+            try:
+                self.mp.stop()                                  # (waits for the input thread of VLC; hangs for good when the file lies on a network drive that has stopped answering)
+                self.mp.release()
+                self.instance.release()
+            except Exception as e:
+                debug_log(f"Error during shutdown: {e}")
+
+        worker = threading.Thread(target=release, daemon=True)
+        worker.start()
+        worker.join(self.SHUTDOWN_WAIT)
+        self.stuck = worker.is_alive()                          # True: VLC does not let go (the program then ends without waiting, see main)
+        if self.stuck:
+            debug_log(f"shutdown: VLC does not stop within {self.SHUTDOWN_WAIT} s (the file is probably on a network drive that does not answer): the program ends without it")
         self._callbacks.clear()
 
     def _after_playing(self) -> None:

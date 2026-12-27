@@ -1,5 +1,5 @@
-"""Debug package (menu Deploy => Create debug package): everything that is needed to understand why a search for a commercial (or a cut) went
-wrong, in a folder `debug/<time>` next to the INI file and as a zip file of the same name that can be uploaded.
+"""Debug package (Help => Create debug package, Ctrl+Shift+F1): everything that is needed to understand why a search for a commercial (or a cut) went
+wrong, in a folder `debug/<time>` next to the settings file and as a zip file of the same name that can be uploaded.
 
 Contents: README.txt, segment.json (cut values, neighbours, times), delogo.json (the rectangle or the RemoveLogo mask), reference_logo.json and
 reference_logo_edges.png, last_search.json (what the last search did: method, crop, every frame it looked at, the result), options.txt, versions.txt,

@@ -28,6 +28,7 @@ from mediaprobe import AudioInfo, MediaInfo, VideoInfo
 from player import FakePlayer
 from project import load_segments, save_segments, segment_row, timeof
 from settings import Settings
+import version
 
 errors = []
 
@@ -37,10 +38,25 @@ def check(cond, msg):
         errors.append(msg)
 
 
+def put_ini(path, text):
+    """Writes a settings file (mediamaker.json) from the text of an INI file of the versions up to 1.1 (the tests keep their INI texts; legacy_ini converts them)."""
+    import legacy_ini
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    settings = Settings.__new__(Settings)
+    settings.path, settings.load_error, settings.data = path, "", legacy_ini.to_data(text)
+    settings.save()
+
+
+def copy_ini(source, path):
+    import legacy_ini
+    with open(source, "rb") as f:
+        put_ini(path, legacy_ini.decode(f.read()))
+
+
 # ----------------------------------------------------------------------------- Settings
 def test_settings(tmp):
-    ini = os.path.join(tmp, "MediaMaker.ini")
-    shutil.copy(os.path.join(HERE, "sample_MediaMaker.ini"), ini)
+    ini = os.path.join(tmp, "mediamaker.json")
+    copy_ini(os.path.join(HERE, "sample_MediaMaker.ini"), ini)
     before = open(ini, "rb").read()
     s = Settings(ini)
     check(s.options["crop"] == "72" and s.options["floor"] == "2", f"options: {s.options}")
@@ -48,22 +64,26 @@ def test_settings(tmp):
     check(len(s.profiles) == 11 and s.profiles["HD"]["scale"] == "1280:720", f"profiles: {list(s.profiles)}")
     check(s.last.endswith("Elysium.ts"), f"last: {s.last}")
     check("Target video bitrate" in s.tooltip("bv"), "tooltip")
-    # change: only the affected line changes
+    # change and save: the file is JSON, the other values stay
     s.set_option("crop", 70)
     s.save()
-    after = open(ini, "rb").read()
-    old_lines, new_lines = before.decode("cp1252").split("\r\n"), after.decode("utf-8").split("\r\n")
-    changed = [(a, b) for a, b in zip(old_lines, new_lines) if a != b]
-    check(len(old_lines) == len(new_lines) and len(changed) == 1 and changed[0][1].startswith("options=") and
-          'crop="70"' in changed[0][1], f"change not limited to one line: {changed}")
+    data = json.load(open(ini, encoding="utf-8"))
+    check(data["format"] == "mediamaker-settings" and data["options"]["crop"] == "70" and data["options"]["floor"] == "2" and "ToolTipText" not in data, f"JSON file: {list(data)}")
+    check(not os.path.exists(ini + ".tmp"), "no temporary file stays behind")
     check(Settings(ini).options["crop"] == "70" and Settings(ini).options["floor"] == "2", "Reload")
     s2 = Settings(ini)
     s2.last = "/tmp/x y.ts"
     check(Settings(ini).last == "/tmp/x y.ts", "save last")
-    s2.set("new section", "k", "v")
-    s2.save()
-    check(Settings(ini).get("new section", "k") == "v", "create a new section")
-    print("Settings: OK (options, profile, 11 named profiles, changing replaces exactly one line)")
+    # a damaged file: renamed to .bad, empty settings, the reason is told
+    open(ini, "w", encoding="utf-8").write('{"format": "mediamaker-settings", "options": ')
+    broken = Settings(ini)
+    check(broken.load_error and broken.options == {} and os.path.exists(ini + ".bad") and not os.path.exists(ini), f"damaged file: {broken.load_error!r}")
+    open(ini, "w", encoding="utf-8").write('{"format": "something else"}')
+    check(Settings(ini).load_error and os.path.exists(ini + ".bad"), "a JSON file of another kind is not taken")
+    open(ini, "w", encoding="utf-8").write('{"format": "mediamaker-settings", "options": []}')
+    check("options" in Settings(ini).load_error, "wrong type of a part")
+    os.remove(ini + ".bad")
+    print("Settings: OK (options, profile, 11 named profiles, JSON file, damaged file)")
 
 
 # ----------------------------------------------------------------------------- Project file
@@ -98,11 +118,11 @@ def test_project(tmp):
 def make_window(tmp, probe=None, fresh=False, thumb_fn=None, first_fn=None, **kwargs):
     import mediamaker
     os.environ["HOME"] = tmp                                     # the home folder of the test is the folder of the window: the batch script goes there (and never into the real one)
-    ini = os.path.join(tmp, "MediaMaker.ini")
+    ini = os.path.join(tmp, "mediamaker.json")
     if not os.path.exists(ini):
-        shutil.copy(os.path.join(HERE, "sample_MediaMaker.ini"), ini)
+        copy_ini(os.path.join(HERE, "sample_MediaMaker.ini"), ini)
     mediamaker.frmMain.UI_SCALE = kwargs.pop("ui_scale", 100)    # (the layout tests count in the pixels of the form; test_ui_scale asks for 125)
-    win = mediamaker.frmMain(Settings(ini), FakePlayer(), os.path.join(tmp, "MediaMaker.json"),
+    win = mediamaker.frmMain(Settings(ini), FakePlayer(), os.path.join(tmp, "segments.json"),
                              **({"probe": probe} if probe else {}), **({"thumb_fn": thumb_fn} if thumb_fn else {}), fresh=fresh,
                              first_fn=first_fn or (lambda path, fps: 0), **kwargs)
     win.messages = []
@@ -152,8 +172,8 @@ def test_app(tmp, videos):
     check(win.lblInfo.text() == "Frame 0" and win.lblTime.text() == "Time 00:00:00.000", f"display {win.lblInfo.text()}")
     check(win.lblText[0].text() == "00:00:06", f"total length {win.lblText[0].text()}")
     check(win.cmdPos[3].text() == "|>", "play button after loading")
-    check(Settings(os.path.join(tmp, "MediaMaker.ini")).last == s2, "last saved")
-    check(load_segments(os.path.join(tmp, "MediaMaker.json"))[0].end == 148, "list saved")
+    check(Settings(os.path.join(tmp, "mediamaker.json")).last == s2, "last saved")
+    check(load_segments(os.path.join(tmp, "segments.json"))[0].end == 148, "list saved")
 
     # Navigation
     win.cmdPos_Click(4)
@@ -221,7 +241,7 @@ def test_app(tmp, videos):
 
 def test_fresh_and_paths(tmp, videos):
     """New job empties the list; relative paths are stored as full paths."""
-    project = os.path.join(tmp, "MediaMaker.json")
+    project = os.path.join(tmp, "segments.json")
     s2 = os.path.join(videos, "sample2.ts")
     old = [Segment(1, s2, "sample2.ts", 0, 148, 148, Fraction(25), 720, 576, 0, 0, "a", 0, 0, 0, 0, 48000, "")] * 2
     save_segments(project, old)
@@ -322,7 +342,7 @@ def test_counting_and_network(tmp, videos):
     seg.start, seg.end = 100, 300
     win.frames_counted(f, 450, 0, 0.0)
     check((seg.start, seg.end, seg.total_frames) == (100, 300, 450), "markers unchanged with a larger number")
-    check(load_segments(os.path.join(tmp, "MediaMaker.json"))[0].total_frames == 450, "saved")
+    check(load_segments(os.path.join(tmp, "segments.json"))[0].total_frames == 450, "saved")
     # 3) cancel counting
     from mediamaker import FrameCounter
     class Proc:
@@ -347,11 +367,11 @@ def test_counting_and_network(tmp, videos):
     open(real, "w").close()
     stale = os.path.join(tmp, "run", "kio-fuse-ALTcd", "smb", "nas", "movie", "Film 1.ts")
     seg2 = Segment(1, stale, "Film 1.ts", 0, 100, 100, Fraction(25), 720, 576, 0, 0, "a", 0, 0, 0, 0, 48000, "")
-    save_segments(os.path.join(tmp, "MediaMaker.json"), [seg2])
+    save_segments(os.path.join(tmp, "segments.json"), [seg2])
     win = make_window(tmp)
     win.showEvent(None)
     check(win.segments[0].path == real and not win.messages, f"path resolved: {win.segments[0].path}")
-    check(load_segments(os.path.join(tmp, "MediaMaker.json"))[0].path == real, "resolved path saved")
+    check(load_segments(os.path.join(tmp, "segments.json"))[0].path == real, "resolved path saved")
     print("Counting and network drive: OK (estimate, counting in the background, markers stay, cancellable, kio-fuse paths)")
 
 
@@ -389,7 +409,7 @@ def test_profiles(tmp, videos):
 
     # --- INI: named profiles
     ini = os.path.join(tmp, "profiles.ini")
-    shutil.copy(os.path.join(HERE, "sample_MediaMaker.ini"), ini)
+    copy_ini(os.path.join(HERE, "sample_MediaMaker.ini"), ini)
     st = Settings(ini)
     st.save_profile("My profile [test]", ok_profile)
     st.save_profile("HD", dict(st.profiles["HD"], bv="9999k"))                       # overwrite
@@ -406,7 +426,7 @@ def test_profiles(tmp, videos):
     # --- main window
     workdir = os.path.join(tmp, "profwin")
     os.makedirs(workdir)
-    shutil.copy(os.path.join(HERE, "sample_MediaMaker.ini"), os.path.join(workdir, "MediaMaker.ini"))
+    copy_ini(os.path.join(HERE, "sample_MediaMaker.ini"), os.path.join(workdir, "mediamaker.json"))
     win = make_window(workdir)
     win.showEvent(None)
     check(len(win.profile_actions) == 11 and win.mnuLoadProfile.called("setEnabled") == [(True,)], "profile menu filled")
@@ -425,7 +445,7 @@ def test_profiles(tmp, videos):
     hd.triggered.emit(False)
     check(win.profile["scale"] == "1280:720" and win.lblText[2].text() == "1280:720" and win.lblText[3].text() == "29.970",
           "load profile: display")
-    check(Settings(os.path.join(workdir, "MediaMaker.ini")).profile["scale"] == "1280:720", "load profile: saved")
+    check(Settings(os.path.join(workdir, "mediamaker.json")).profile["scale"] == "1280:720", "load profile: saved")
     # edit profile: first invalid, then valid; cancel changes nothing
     answers = [dict(win.profile, scale="abc"), dict(win.profile, scale="1920:1080", bv="5000k")]
     seen = []
@@ -441,7 +461,7 @@ def test_profiles(tmp, videos):
     win.edit_pairs = lambda title, pairs, groups=None, start=0: dict(pairs, crop="70", floor="1")
     win.mnuOptions_Click()
     check(win.options["crop"] == "70" and win.options["floor"] == "1" and win.options["blackness"] == "12", "options changed")
-    check(Settings(os.path.join(workdir, "MediaMaker.ini")).options["crop"] == "70", "options in the INI file")
+    check(Settings(os.path.join(workdir, "mediamaker.json")).options["crop"] == "70", "options in the INI file")
     win.edit_pairs = lambda title, pairs, groups=None, start=0: dict(pairs, crop="abc")
     n_msgs = len(win.messages)
     answers2 = [dict(win.options, crop="abc"), None]
@@ -919,12 +939,12 @@ def test_segments(tmp, videos):
     check(titles() == ["sample2.ts", "sample3.ts"] and win.current == 0, "up")
     win.cmdCommand_Click(1)
     check(win.current == 0, "all the way up: no change")
-    check([s.path for s in load_segments(os.path.join(tmp, "seekwin", "MediaMaker.json"))] == [s2, s3], "order saved")
+    check([s.path for s in load_segments(os.path.join(tmp, "seekwin", "segments.json"))] == [s2, s3], "order saved")
     win.cmdCommand_Click(0)
     check(len(win.segments) == 1 and win.current == 0 and win.segments[0].path == s3 and "stop" in win.player.log
           and f"load {s3}" in win.player.log and win.lvwSegments.current_row() == 0
           and win.lvwSegments.row_count() == 1 and win.lvwSegments.topLevelItem(0).text(0) == "01"
-          and len(load_segments(os.path.join(tmp, "seekwin", "MediaMaker.json"))) == 1,
+          and len(load_segments(os.path.join(tmp, "seekwin", "segments.json"))) == 1,
           "delete: the successor is selected and loaded")
     win.cmdCommand_Click(5)
     check(win._modal_child is not None and not any("ported" in m for m in win.messages) and all(win.fraCrop[i].isVisible() for i in range(4)), "crop: the window opens, no note, the bands are shown")
@@ -936,7 +956,7 @@ def test_segments(tmp, videos):
     win.answer = True
     win.cmdCommand_Click(3)
     check(win.segments == [] and win.lvwSegments.row_count() == 0 and win.lblText[0].text() == "00:00:00"
-          and load_segments(os.path.join(tmp, "seekwin", "MediaMaker.json")) == [], "remove all: yes")
+          and load_segments(os.path.join(tmp, "seekwin", "segments.json")) == [], "remove all: yes")
     # --- selection after deleting: last entry -> new last, entry in the middle -> successor, finally empty list
     sample = os.path.join(videos, "sample.ts")
     dwin = seek_window(tmp, videos, ("sample2.ts", "sample3.ts", "sample.ts"), workdir="delwin")
@@ -975,7 +995,7 @@ def test_segments(tmp, videos):
           f"search for the start of the movie: frame {win.Slider1.value()}, time {win.player.time}")
     check(min(probes) >= 125 and len(probes) < 40 and win.dialogs[-1].closed and "Seeking" in win.dialogs[-1].message,
           f"search starts behind the minimum length of a commercial (pause): {min(probes)}, {len(probes)} probes")
-    check(len(load_segments(os.path.join(tmp, "dupwin", "MediaMaker.json"))) == 2, "saved")
+    check(len(load_segments(os.path.join(tmp, "dupwin", "segments.json"))) == 2, "saved")
     # marker B at the end of the movie: nothing to duplicate
     win.lvwSegments.select_row(0)
     win.lvwSegments_Click()
@@ -1170,7 +1190,7 @@ def test_first_frame(tmp, videos):
     cells = win.timeline_cells()
     check([c[0] for c in cells][:10] == ["image"] * 10 and [c[0] for c in cells][10:] == ["cross"] * 10, "end: frames on the left, crosses on the right")
     # saved, whole file = no trim in the command
-    check(load_segments(os.path.join(work, "MediaMaker.json"))[0].first_frame == 10, "first_frame saved")
+    check(load_segments(os.path.join(work, "segments.json"))[0].first_frame == 10, "first_frame saved")
     job = Job(os.path.join(tmp, "o.mp4"), {"scale": "720:576", "sws_flags": "lanczos", "fps": "25.000", "bv": "3072k", "ba": "192k",
                                           "acodec_out": "aac", "ar": "48000"}, {}, [seg])
     times = {s2: (Fraction(7, 5), Fraction(228, 125))}
@@ -1209,12 +1229,12 @@ def test_marker_start(tmp, videos):
     legacy = [Segment(1, s2, "sample2.ts", 0, 148, 148, Fraction(25), 720, 576, 3000, 192, "a", 0, 0, 0, 0, 48000, "", first_unknown=True),
               Segment(2, s2, "sample2.ts", 50, 148, 148, Fraction(25), 720, 576, 3000, 192, "a", 0, 0, 0, 0, 48000, "", first_unknown=True),
               Segment(3, s2, "sample2.ts", 20, 90, 148, Fraction(25), 720, 576, 3000, 192, "a", 0, 0, 0, 0, 48000, "", first_unknown=True)]
-    save_segments(os.path.join(work, "MediaMaker.json"), legacy)
+    save_segments(os.path.join(work, "segments.json"), legacy)
     win = make_window(work, thumb_fn=quick_thumbs, first_fn=lambda path, fps: 10)
     win.showEvent(None)
     got = [(s.first_frame, s.start, s.end, s.total_frames) for s in win.segments]
     check(got == [(10, 10, 158, 158), (10, 50, 158, 158), (10, 20, 90, 158)], f"old list converted: {got}")
-    check([(s.first_frame, s.start, s.end, s.total_frames) for s in load_segments(os.path.join(work, "MediaMaker.json"))] == got, "converted and saved")
+    check([(s.first_frame, s.start, s.end, s.total_frames) for s in load_segments(os.path.join(work, "segments.json"))] == got, "converted and saved")
     win2 = make_window(work, thumb_fn=quick_thumbs, first_fn=lambda path, fps: 99)           # do not convert again
     win2.showEvent(None)
     check([(s.first_frame, s.total_frames) for s in win2.segments] == [(10, 158)] * 3, "already converted list stays unchanged")
@@ -1226,19 +1246,19 @@ def test_marker_start(tmp, videos):
     work_mp4 = os.path.join(tmp, "legacywin_mp4")
     os.makedirs(work_mp4, exist_ok=True)
     known = [dataclasses.replace(legacy[0], first_unknown=False, first_frame=0, index=i + 1) for i in range(3)]
-    save_segments(os.path.join(work_mp4, "MediaMaker.json"), known)
-    check('"first_frame": 0' in open(os.path.join(work_mp4, "MediaMaker.json"), encoding="utf-8").read(), "a list that knows the first frame writes the entry, also when it is 0")
+    save_segments(os.path.join(work_mp4, "segments.json"), known)
+    check('"first_frame": 0' in open(os.path.join(work_mp4, "segments.json"), encoding="utf-8").read(), "a list that knows the first frame writes the entry, also when it is 0")
     started = make_window(work_mp4, thumb_fn=quick_thumbs, first_fn=counting_first)
     started.showEvent(None)
     check(probed == [] and all(not s.first_unknown for s in started.segments), f"list saved by this version, first frame 0: nothing is read at the start: {probed}")
     work_old = os.path.join(tmp, "legacywin_old")
     os.makedirs(work_old, exist_ok=True)
-    save_segments(os.path.join(work_old, "MediaMaker.json"), [dataclasses.replace(legacy[0], first_unknown=True, index=i + 1) for i in range(3)])
-    check('"first_frame"' not in open(os.path.join(work_old, "MediaMaker.json"), encoding="utf-8").read(), "an old list is saved without the entry (it stays 'not known yet')")
+    save_segments(os.path.join(work_old, "segments.json"), [dataclasses.replace(legacy[0], first_unknown=True, index=i + 1) for i in range(3)])
+    check('"first_frame"' not in open(os.path.join(work_old, "segments.json"), encoding="utf-8").read(), "an old list is saved without the entry (it stays 'not known yet')")
     older = make_window(work_old, thumb_fn=quick_thumbs, first_fn=counting_first)
     older.showEvent(None)
     check(probed == [s2] and all(not s.first_unknown for s in older.segments), f"old list: the file is read ONCE for three segments of the same file: {probed}")
-    check('"first_frame": 0' in open(os.path.join(work_old, "MediaMaker.json"), encoding="utf-8").read(), "and the entry is written, even though the result was 0")
+    check('"first_frame": 0' in open(os.path.join(work_old, "segments.json"), encoding="utf-8").read(), "and the entry is written, even though the result was 0")
     probed.clear()
     again = make_window(work_old, thumb_fn=quick_thumbs, first_fn=counting_first)
     again.showEvent(None)
@@ -1618,8 +1638,8 @@ def test_option_changes(tmp, videos):
     # --- main window: migration, dialog
     work = os.path.join(tmp, "migrate")
     os.makedirs(work)
-    shutil.copy(os.path.join(HERE, "sample_MediaMaker.ini"), os.path.join(work, "MediaMaker.ini"))
-    ini = os.path.join(work, "MediaMaker.ini")
+    copy_ini(os.path.join(HERE, "sample_MediaMaker.ini"), os.path.join(work, "mediamaker.json"))
+    ini = os.path.join(work, "mediamaker.json")
     st = Settings(ini)
     st.set_option("pad", "True")
     st.set_option("focus", "0")
@@ -2275,8 +2295,8 @@ def test_dialog_styles_and_batch_path(tmp, videos):
     work = os.path.join(tmp, "batchpath")
     os.makedirs(work, exist_ok=True)
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="batchpath")
-    default_script = os.path.splitext(win.settings.path)[0] + ".sh"
-    check(win.batch_path() == default_script, "default: next to the INI file")
+    default_script = os.path.join(os.path.expanduser("~"), version.BATCH_NAME)
+    check(win.batch_path() == default_script, "default: in the home folder")
     win.ask_output = lambda title, suggestion: os.path.join(work, "Film")
     win.settings.set_option("batch", os.path.join(work, "elsewhere", "job.sh"))
     win.mnuBatch_Click()
@@ -2290,35 +2310,32 @@ def test_dialog_styles_and_batch_path(tmp, videos):
     finally:
         os.environ["HOME"] = old_home
     ignored = open(os.path.join(ROOT, ".gitignore"), encoding="utf-8").read().splitlines()
-    check({"MediaMaker.ini", "MediaMaker.json", "MediaMaker.sh"} <= set(ignored), ".gitignore lists the personal files including the script")
+    check({"mediamaker.json", "segments.json", "MediaMaker.sh"} <= set(ignored), ".gitignore lists the personal files including the script")
     print("Dialog styles and batch path: OK (tabs or list, Media info, INI key batch, .gitignore)")
 
 
 def test_example_ini(tmp, videos):
-    """The example INI file is valid, carries batch, player, dialog_style ... only inside options=, and keeps its comments when it is changed."""
+    """The example settings file (mediamaker.example.json) is what the program writes for a new file: valid, with the example profiles."""
     import dialogs
-    from profiles import validate_options, validate_profile
+    from cutlist import parse_kv as kv
+    from profiles import DEFAULT_PROFILES, validate_options, validate_profile
     from settings import default_options
-    example = os.path.join(ROOT, "MediaMaker.example.ini")
+    example = os.path.join(ROOT, "mediamaker.example.json")
     work = os.path.join(tmp, "exampleini")
     os.makedirs(work, exist_ok=True)
-    ini = os.path.join(work, "MediaMaker.ini")
+    ini = os.path.join(work, "mediamaker.json")
     shutil.copy(example, ini)
     st = Settings(ini)
-    check(st.options.get("batch") == "~/MediaMaker.sh" and st.options.get("player") == "memory" and st.options.get("dialog_style") == "tabs",
-          "batch, player and dialog_style are set in options=")
-    check(all(st.get("settings", k) is None for k in ("batch", "player", "dialog_style", "vlc_args", "hide_messages")), "no standalone lines for the settings that moved into options=")
-    check(not st.migrate_legacy_keys(), "nothing is left to migrate")
+    check(not st.load_error and st.options == default_options(), f"the options of the example are the defaults: {st.load_error}")
     check(validate_options({**default_options(), **st.options}) == [] and validate_profile(st.profile) == [] and len(st.profiles) == 13, "options, profile and the 13 profiles are valid")
-    check(dialogs.set_style(st.get("settings", "dialog_style")) == "tabs", "dialog_style value is understood")
-    before = open(ini, "rb").read().split(b"\r\n")
-    st.set_option("crop", "70")
-    st.save()
-    after = open(ini, "rb").read().split(b"\r\n")
-    changed = [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
-    check(len(before) == len(after) and len(changed) == 1 and any(l.startswith(b"; Everything that Config => Options can set") for l in after),
-          f"changing an option replaces one line, the comments stay: {changed}")
-    print("Example INI: OK (settings, comments, still valid)")
+    check(st.profiles == {name: kv(value) for name, value in DEFAULT_PROFILES.items()}, "the profiles of the example are DEFAULT_PROFILES")
+    check(dialogs.set_style(st.options.get("dialog_style")) == "tabs", "dialog_style value is understood")
+    fresh = Settings(os.path.join(work, "fresh.json"))
+    fresh.seed_default_profiles()
+    fresh.set_options(default_options())
+    fresh.set_profile(kv(DEFAULT_PROFILES["TV RIP (SD)"]))
+    check({k: v for k, v in fresh.data.items()} == {k: v for k, v in st.data.items()}, "a new file written by the program has the content of the example")
+    print("Example settings: OK (valid, profiles, same as a new file)")
 
 
 def test_options_in_options_string(tmp, videos):
@@ -2329,33 +2346,20 @@ def test_options_in_options_string(tmp, videos):
     from settings import DEFAULT_TOOLTIPS, default_options
     work = os.path.join(tmp, "legacy_ini")
     os.makedirs(work, exist_ok=True)
-    ini = os.path.join(work, "MediaMaker.ini")
-    open(ini, "w", encoding="utf-8").write('[settings]\noptions=crop="72" player="memory"\nbatch=~/MediaMaker.sh\nplayer=embed\n'
+    ini = os.path.join(work, "mediamaker.json")
+    put_ini(ini, '[settings]\noptions=crop="72" player="memory"\nbatch=~/MediaMaker.sh\nplayer=embed\n'
                                            'dialog_style=list\nvlc_args=--vout=xcb_x11\nhide_messages=abc|def\nlast=/x/y.ts\n[ToolTipText]\ncrop=c\n')
     st = Settings(ini)
-    check(st.delete("settings", "last") and st.get("settings", "last") is None and not st.delete("settings", "last")
-          and not st.delete("nosection", "x"), "delete removes one line")
-    st = Settings(ini)
-    check(st.migrate_legacy_keys() is True, "old keys are found")
     check(st.options == {"crop": "72", "player": "memory", "batch": "~/MediaMaker.sh", "dialog_style": "list", "vlc_args": "--vout=xcb_x11",
-                         "hide_messages": "abc|def"}, f"values moved into options=, an existing option wins over the old key: {st.options}")
-    check(all(st.get("settings", k) is None for k in ("batch", "dialog_style", "vlc_args", "hide_messages")) and st.get("settings", "last") == "/x/y.ts"
-          and st.get("settings", "options") is not None and st.get("settings", "profile") is None, "old lines removed, other keys untouched")
-    check(st.migrate_legacy_keys() is False, "a second run changes nothing")
-    st.save()
-    text = open(ini, encoding="utf-8").read()
-    check("\nbatch=" not in text and "\nplayer=" not in text and "[ToolTipText]\ncrop=c" in text, "the INI file keeps its other parts")
+                         "hide_messages": "abc|def"} and st.last == "/x/y.ts", f"values of old separate keys moved into the options, an existing option wins over the old key: {st.options}")
     # start: the options needed before the window exists
-    open(ini, "w", encoding="utf-8").write('[settings]\nplayer=embed\ndialog_style=list\nvlc_args=--vout=xcb_x11 --no-audio\nhide_messages=one|two||three\n')
+    put_ini(ini, '[settings]\nplayer=embed\ndialog_style=list\nvlc_args=--vout=xcb_x11 --no-audio\nhide_messages=one|two||three\n')
     expected = {"dialog_style": "list", "player": "embed", "vlc_args": "--vout=xcb_x11 --no-audio", "hide_messages": ["one", "two", "three"]}
-    text = lambda: open(ini, encoding="utf-8").read()
-    check(mediamaker.startup_choices(Settings(ini)) == expected and "\nplayer=" not in text() and "\nvlc_args=" not in text()
-          and 'player="embed"' in text() and 'hide_messages="one|two||three"' in text(), "startup: values from the old keys, INI file migrated")
-    check(mediamaker.startup_choices(Settings(ini)) == expected, "startup again: from options=")
-    open(ini, "w", encoding="utf-8").write('[settings]\noptions=player="nonsense" dialog_style="x"\n')
+    check(mediamaker.startup_choices(Settings(ini)) == expected, "startup: values of the old keys (taken over from the INI file)")
+    put_ini(ini, '[settings]\noptions=player="nonsense" dialog_style="x"\n')
     check(mediamaker.startup_choices(Settings(ini)) == {"dialog_style": "tabs", "player": "memory", "vlc_args": "", "hide_messages": []}, "invalid values fall back to tabs and memory")
-    open(ini, "w", encoding="utf-8").write('[settings]\n')
-    check(mediamaker.startup_choices(Settings(ini)) == {"dialog_style": "tabs", "player": "memory", "vlc_args": "", "hide_messages": []}, "empty INI file: defaults")
+    put_ini(ini, '[settings]\n')
+    check(mediamaker.startup_choices(Settings(ini)) == {"dialog_style": "tabs", "player": "memory", "vlc_args": "", "hide_messages": []}, "empty settings: defaults")
     # defaults, groups, suggestions, checking, tooltips
     d = default_options()
     check(d["batch"] == "" and d["player"] == "memory" and d["dialog_style"] == "tabs" and d["vlc_args"] == "" and d["hide_messages"] == "", "defaults")
@@ -2368,15 +2372,15 @@ def test_options_in_options_string(tmp, videos):
     check(all(k in DEFAULT_TOOLTIPS for k in ("batch", "player", "dialog_style", "vlc_args", "hide_messages")), "explanations")
     restart = [k for k in default_options() if "next start" in DEFAULT_TOOLTIPS.get(k, "")]
     check(sorted(restart) == ["hide_messages", "player", "update_check", "vlc_args"], f"the explanations of the options that act only after a restart say so: {restart}")
-    # window: migration at the start of the window, dialog style applied after the options dialog
-    open(ini, "w", encoding="utf-8").write('[settings]\nbatch=~/job.sh\n')
+    # window: the old key is an option, dialog style applied after the options dialog
+    put_ini(ini, '[settings]\nbatch=~/job.sh\n')
     win = make_window(work)
     win.showEvent(None)
-    check(win.options["batch"] == "~/job.sh" and Settings(ini).get("settings", "batch") is None, "the window moves old keys into options=, too")
+    check(win.options["batch"] == "~/job.sh", "the window has the old key as an option")
     win.edit_pairs = lambda title, pairs, groups=None, start=0: dict(pairs, dialog_style="list")
     try:
         win.mnuOptions_Click()
-        check(dialogs.NAV_STYLE == "list" and 'dialog_style="list"' in open(ini, encoding="utf-8").read(), "dialog_style from the options dialog applies at once")
+        check(dialogs.NAV_STYLE == "list" and json.load(open(ini, encoding="utf-8"))["options"]["dialog_style"] == "list", "dialog_style from the options dialog applies at once")
     finally:
         dialogs.set_style("tabs")
     print("Options player, dialog_style and batch: OK (options string, groups, checking, migration of old keys, startup)")
@@ -2546,14 +2550,14 @@ def test_delogo(tmp, videos):
     win.cmdCommand_Click(6)
     check(asked == ["Do you want to activate the DeLogo filter?"] and seg.mask == "0.005848 0.875433 0.064327 0.114187" and not frame.isVisible()
           and win.delogo_last == seg.mask, f"activated: fractions of the preview area in the mask column: {seg.mask!r}")
-    check(load_segments(os.path.join(tmp, "delogowin", "MediaMaker.json"))[0].mask == seg.mask, "the list is saved")
+    check(load_segments(os.path.join(tmp, "delogowin", "segments.json"))[0].mask == seg.mask, "the list is saved")
     check(win.lvwSegments.topLevelItem(0).text(18) == seg.mask, "shown in the mask column of the list")
     win.cmdCommand_Click(6)
     check(frame.isVisible() and geo() == (547, 253, 33, 33), f"clicking again shows the stored rectangle: {geo()}")
     win.answer = False
     win.cmdCommand_Click(6)
     check(seg.mask == "" and not frame.isVisible() and win.delogo_last == "0.005848 0.875433 0.064327 0.114187" and
-          load_segments(os.path.join(tmp, "delogowin", "MediaMaker.json"))[0].mask == "", "answer No: filter off, the last rectangle is remembered")
+          load_segments(os.path.join(tmp, "delogowin", "segments.json"))[0].mask == "", "answer No: filter off, the last rectangle is remembered")
     # --- next segment: offer the previous area again (Yes / No / Cancel); a change of the selection removes the rectangle
     answers = ["yes", "yes", "no", "cancel"]
     questions = []
@@ -2754,7 +2758,7 @@ def test_removelogo(tmp, videos):
     check(seg.mask == b64 and seg.has_png_mask and not seg.has_delogo and not win.fraCrop[0].isVisible()
           and win.messages[-1] == f"PNG mask for the removelogo filter was created and saved successfully.\n\n(Size: {len(b64)} bytes)",
           f"mask stored in the segment: {win.messages[-1]!r}")
-    check(load_segments(os.path.join(tmp, "removelogowin", "MediaMaker.json"))[0].mask == b64, "the list is saved")
+    check(load_segments(os.path.join(tmp, "removelogowin", "segments.json"))[0].mask == b64, "the list is saved")
     empty = logo.mask_to_png_b64(np.zeros((576, 720), bool))
     win.monochrome = lambda frame_number: empty
     win.cmdCommand_MouseDown(6, 1, 1, 0, 0)
@@ -2829,14 +2833,14 @@ def test_logo_options_tooltip_and_dialog_layout(tmp, videos):
     tip = win.logo_tooltip
     button = win.cmdCommand[6]
     texts = lambda: [a[0] for a in button.called("setToolTip")]
-    check(texts()[-1] == "Open/close DeLogo dialog", f"normal tooltip: {texts()[-1]}")
+    check(texts()[-1] == "Open/close DeLogo dialog (Ctrl+L)", f"normal tooltip: {texts()[-1]}")
     tip.set_shift(True)
-    check(texts()[-1] == "Open/close RemoveLogo dialog", "Shift down: the text of the removelogo dialog")
+    check(texts()[-1] == "Open/close RemoveLogo dialog (Ctrl+Shift+L)", "Shift down: the text of the removelogo dialog")
     n = len(texts())
     tip.set_shift(True)
     check(len(texts()) == n, "no change, no new text")
     tip.set_shift(False)
-    check(texts()[-1] == "Open/close DeLogo dialog", "Shift released: back to the DeLogo text")
+    check(texts()[-1] == "Open/close DeLogo dialog (Ctrl+L)", "Shift released: back to the DeLogo text")
     state = {"shift": False}
     widget = type(button)()
     tip2 = vbqt.ShiftToolTip(widget, "normal", "with shift", shift_down=lambda: state["shift"])
@@ -2959,13 +2963,13 @@ def test_display_aspect(tmp, videos):
 
 
 def test_recent_dirs(tmp, videos):
-    """Folders used recently: kept in the INI file, offered in a selection list when the target file of a batch is entered."""
+    """Folders used recently: kept in the settings file, offered in a selection list when the target file of a batch is entered."""
     import dialogs
     from PySide6 import QtWidgets as W
     work = os.path.join(tmp, "recent")
     os.makedirs(work, exist_ok=True)
-    ini = os.path.join(work, "MediaMaker.ini")
-    open(ini, "w", encoding="utf-8").write("[settings]\n")
+    ini = os.path.join(work, "mediamaker.json")
+    put_ini(ini, "[settings]\n")
     st = Settings(ini)
     check(st.recent_dirs == [], "no folders at first")
     st.add_recent_dir("/a/b")
@@ -2981,7 +2985,7 @@ def test_recent_dirs(tmp, videos):
     check(len(st.recent_dirs) == 10 and st.recent_dirs[0] == "/d13" and st.recent_dirs[-1] == "/d4", f"at most 10, the oldest fall out: {st.recent_dirs[:2]} ... {st.recent_dirs[-1]}")
     st.save()
     check(Settings(ini).recent_dirs == st.recent_dirs, "stored in the INI file")
-    check("[settings]\nrecent_dirs=" in open(ini, encoding="utf-8").read() or "recent_dirs=" in open(ini, encoding="utf-8").read(), "key recent_dirs in [settings]")
+    check(json.load(open(ini, encoding="utf-8"))["recent_dirs"] == st.recent_dirs, "key recent_dirs in the file")
     # --- the input dialog (folder in a selection list + file name)
     made = {}
     class Combo(W.QComboBox):
@@ -3073,18 +3077,18 @@ def test_logo_mask_as_in_vb6(tmp, videos):
     # --- the command always uses ffmpeg's removelogo, also with an old INI file that still has the dropped options
     work = os.path.join(tmp, "oldlogo")
     os.makedirs(work, exist_ok=True)
-    ini = os.path.join(work, "MediaMaker.ini")
-    open(ini, "w", encoding="utf-8").write('[settings]\noptions=crop="72" logo_fill="smooth" fill_sigma="9" mask_fill="False" mask_grow="3" player="memory"\n')
+    ini = os.path.join(work, "mediamaker.json")
+    put_ini(ini, '[settings]\noptions=crop="72" logo_fill="smooth" fill_sigma="9" mask_fill="False" mask_grow="3" player="memory"\n')
     win = make_window(work)
     win.showEvent(None)
     check("logo_fill" not in win.options and "mask_grow" not in win.options and "fill_sigma" not in win.options and "mask_fill" not in win.options, "the dropped options are not offered")
-    text = open(ini, encoding="utf-8").read()
-    check("logo_fill" not in text and "mask_grow" not in text and 'crop="72"' in text and 'player="memory"' in text, f"they are removed from the INI file, the rest stays: {text.strip()!r}")
+    kept = json.load(open(ini, encoding="utf-8"))["options"]
+    check("logo_fill" not in kept and "mask_grow" not in kept and kept.get("crop") == "72" and kept.get("player") == "memory", f"they are removed from the settings, the rest stays: {kept}")
     w2 = seek_window(tmp, videos, ("sample2.ts",), workdir="vb6mask", first_fn=first_frame_number)
     m = np.zeros((576, 720), bool)
     m[81:118, 632:666] = True
     w2.segments[0].mask = logo.mask_to_png_b64(m)
-    w2.settings.set("settings", "options", w2.settings.get("settings", "options") + ' logo_fill="smooth"')
+    w2.settings.set_option("logo_fill", "smooth")
     cmd = " ".join(ffmpeg_cmd.build_command(w2.make_job(os.path.join(tmp, "o.mp4"))))
     check("removelogo=removelogo01.png" in cmd and "movie=" not in cmd and "gblur" not in cmd, "the command is ffmpeg's removelogo, whatever an old INI says")
     # --- options, explanations, groups
@@ -3216,7 +3220,7 @@ def test_first_frame_check(tmp, videos):
     check(marks(win) == "X" * 10 + "B" * 10, f"timeline: ten crosses, then the first picture right at the marker: {marks(win)}")
     check(win.Slider1.minimum() == 13 and win.Slider1.maximum() == 161 and win.Slider1.value() >= 13, "slider limits follow")
     check(len(win.messages) == 1 and "frame 13" in win.messages[0] and "3 frame(s) later" in win.messages[0], f"a note tells what happened: {win.messages}")
-    check(load_segments(os.path.join(tmp, "ff_late", "MediaMaker.json"))[0].first_frame == 13, "saved with the corrected first frame")
+    check(load_segments(os.path.join(tmp, "ff_late", "segments.json"))[0].first_frame == 13, "saved with the corrected first frame")
     check("dummy.ts" not in win._verify_first and path not in win._verify_first, "checked once")
     # --- nothing to correct
     win = window(10, 10, "ff_ok")
@@ -3257,7 +3261,7 @@ def test_first_frame_check(tmp, videos):
     win.verify_first_frame = True
     win.showEvent(None)
     win.OpenVideo(path)
-    json_path = os.path.join(work, "MediaMaker.json")
+    json_path = os.path.join(work, "segments.json")
     win2 = make_window(work, thumb_fn=thumbs_from(20), first_fn=lambda p, fps: 10)
     win2.verify_first_frame = True
     win2.showEvent(None)
@@ -3537,7 +3541,7 @@ def test_save_dialog(tmp, videos):
         check(win.ask_save_file("Save as MP4", os.path.join(folder, "film"), filters) == "", "accepted without a file: empty name")
         FakeDialog.chosen = ["/out/film.mp4"]
         # without recent folders no history is set
-        win.settings.set("settings", "recent_dirs", "")
+        win.settings.data["recent_dirs"] = []
         log.clear()
         win.ask_save_file("Save as AVI", os.path.join(folder, "film.avi"), "AVI (*.avi)")
         check(not any(e[0] in ("history", "sidebar") for e in log) and ("selectFile", "film.avi") in log, "no recent folders: no history, the name with its extension")
@@ -3811,11 +3815,11 @@ def test_sessions(tmp, videos):
     infos = sessions.list_sessions(directory)
     first = infos[0]
     check(win.messages[-1] == "Session backup with timestamp 2026.10.25_14-03-12 has been created." and len(infos) == 1 and first.stamp == "2026.10.25_14-03-12", win.messages[-1])
-    check(first.ok and first.segments == 2 and first.titles == list(names) and first.note == "before the cut" and first.has_ini and first.has_list and first.program == mediamaker.VERSION,
+    check(first.ok and first.segments == 2 and first.titles == list(names) and first.note == "before the cut" and first.has_settings and first.has_list and first.program == mediamaker.VERSION,
           f"the session knows its note (white space cleaned), the number and the titles of the segments: {first}")
     with zipfile.ZipFile(first.path) as z:
-        check(sorted(z.namelist()) == ["MediaMaker.ini", "MediaMaker.json", "session.json"] and json.loads(z.read("session.json"))["format"] == "mediamaker-session"
-              and z.read("MediaMaker.json") == open(win.project_path, "rb").read(), "the archive holds INI file, list and manifest")
+        check(sorted(z.namelist()) == ["segments.json", "session.json", "settings.json"] and json.loads(z.read("session.json"))["format"] == "mediamaker-session"
+              and z.read("segments.json") == open(win.project_path, "rb").read(), "the archive holds settings, list and manifest")
     check(not [f for f in os.listdir(directory) if f.endswith(".part")], "no temporary files left")
     win.ask_text = lambda title, label, default="": ""
     win.mnuBackupSession_Click()
@@ -3840,7 +3844,7 @@ def test_sessions(tmp, videos):
     win.messages.clear()
     win.mnuRestoreSession_Click()
     check(len(win.segments) == 1 and not any(m.startswith("Session ") for m in win.messages), "cancelling the choice: nothing happens")
-    chosen["answer"] = ([first], ("list", "ini"), True)
+    chosen["answer"] = ([first], ("list", "settings"), True)
     answers[:] = [False]
     win.mnuRestoreSession_Click()
     check(len(win.segments) == 1 and len(sessions.list_sessions(directory)) == 3, "answer No: nothing is restored, no automatic session")
@@ -3857,7 +3861,7 @@ def test_sessions(tmp, videos):
     n_sessions = len(sessions.list_sessions(directory))
     win.segments.pop()
     win._save()
-    chosen["answer"] = ([first], ("list", "ini"), False)
+    chosen["answer"] = ([first], ("list", "settings"), False)
     answers[:] = [True]
     win.mnuRestoreSession_Click()
     check(len(sessions.list_sessions(directory)) == n_sessions and len(win.segments) == 2 and asked[-1].find("NOT saved first") > 0 and "saved as a session first" not in asked[-1]
@@ -3869,7 +3873,7 @@ def test_sessions(tmp, videos):
     chosen["answer"] = None
     win.mnuRestoreSession_Click()
     check(defaults[-1] is False and win.options["restore_backup"] == "off", "the next time the window opens with the box NOT ticked; cancelling changes nothing")
-    chosen["answer"] = ([first], ("list", "ini"), True)
+    chosen["answer"] = ([first], ("list", "settings"), True)
     answers[:] = [False]
     win.mnuRestoreSession_Click()
     check(win.options["restore_backup"] == "on" and Settings(win.settings.path).options["restore_backup"] == "on", "ticked again: remembered as on, even if the question after it is answered No")
@@ -3878,9 +3882,9 @@ def test_sessions(tmp, videos):
     check(defaults[-1] is True, "and the next window has it ticked again")
     infos_box = [sessions.SessionInfo(stamp="2026.10.21_10-00-00", path="/x", created="2026-10-21T10:00:00", segments=1, titles=["a.ts"])]
     boxes = sessions_dialog.SessionDialog(None, "Restore", "prompt", infos_box, False, True, True, False)
-    check(boxes.chkBackup.isChecked() is False and boxes.chkList.isChecked() and boxes.chkIni.isChecked(), "in the window: the backup box as remembered, the other two always ticked")
+    check(boxes.chkBackup.isChecked() is False and boxes.chkList.isChecked() and boxes.chkSettings.isChecked(), "in the window: the backup box as remembered, the other two always ticked")
     boxes = sessions_dialog.SessionDialog(None, "Restore", "prompt", infos_box, False, True, True, True)
-    check(boxes.chkBackup.isChecked() and boxes.chkList.isChecked() and boxes.chkIni.isChecked(), "all three ticked")
+    check(boxes.chkBackup.isChecked() and boxes.chkList.isChecked() and boxes.chkSettings.isChecked(), "all three ticked")
     from profiles import validate_options
     from settings import default_options
     check(default_options()["restore_backup"] == "on" and validate_options({"restore_backup": "off"}) == [] and len(validate_options({"restore_backup": "maybe"})) == 1, "option restore_backup")
@@ -3894,13 +3898,13 @@ def test_sessions(tmp, videos):
     win.mnuRestoreSession_Click()
     check(len(win.segments) == 2 and win.options["crop"] == "55" and "segment list." in asked[-1] or "the current segment list" in asked[-1], "only the list: the settings stay")
     # only the settings
-    chosen["answer"] = ([first], ("ini",), True)
+    chosen["answer"] = ([first], ("settings",), True)
     answers[:] = [True]
     win.mnuRestoreSession_Click()
     check(win.options["crop"] == "72" and len(win.segments) == 2, "only the settings")
     # damaged session / not restorable
     bad = listed[0]
-    chosen["answer"] = ([bad], ("list", "ini"), True)
+    chosen["answer"] = ([bad], ("list", "settings"), True)
     answers[:] = [True]
     n_infos = len(sessions.list_sessions(directory))
     win.mnuRestoreSession_Click()
@@ -3908,16 +3912,28 @@ def test_sessions(tmp, videos):
     # an archive without the list that is asked for
     only_ini = os.path.join(directory, "2026.10.27_10-00-00.zip")
     with zipfile.ZipFile(only_ini, "w") as z:
-        z.write(win.settings.path, "MediaMaker.ini")
+        z.write(win.settings.path, "settings.json")
     info_ini = sessions.read_info(only_ini)
     chosen["answer"] = ([info_ini], ("list",), True)
     answers[:] = [True]
     win.mnuRestoreSession_Click()
-    check("could not be restored" in win.messages[-1] and "no MediaMaker.json" in win.messages[-1] and len(win.segments) == 2, f"a part that is missing in the session: {win.messages[-1]}")
+    check("could not be restored" in win.messages[-1] and "no segments.json" in win.messages[-1] and len(win.segments) == 2, f"a part that is missing in the session: {win.messages[-1]}")
+    # a session of the versions up to 1.1 (MediaMaker.ini and MediaMaker.json in the zip): the INI file is converted into the settings
+    old_session = os.path.join(directory, "2026.10.26_10-00-00.zip")
+    with zipfile.ZipFile(old_session, "w") as z:
+        z.writestr("MediaMaker.ini", '[settings]\r\noptions=crop="55" floor="2"\r\nlast=/old/x.ts\r\n[profiles]\r\nMyProfile=scale="640:360" fps="25.000"\r\n')
+        z.write(win.project_path, "MediaMaker.json")
+    info_old = sessions.read_info(old_session)
+    check(info_old.ok and info_old.has_settings and info_old.has_list, "an old session is a session (MediaMaker.ini, MediaMaker.json)")
+    chosen["answer"] = ([info_old], ("list", "settings"), False)
+    answers[:] = [True]
+    win.mnuRestoreSession_Click()
+    check(win.settings.options.get("crop") == "55" and win.settings.last == "/old/x.ts" and win.settings.profiles.get("MyProfile", {}).get("scale") == "640:360",
+          f"an old session is restored: INI -> settings: {win.settings.options.get('crop')} {win.settings.last} {list(win.settings.profiles)}")
     # a list in the session that is not a MediaMaker list
     fake_list = os.path.join(directory, "2026.10.28_10-00-00.zip")
     with zipfile.ZipFile(fake_list, "w") as z:
-        z.writestr("MediaMaker.json", json.dumps({"hello": 1}))
+        z.writestr("segments.json", json.dumps({"hello": 1}))
     chosen["answer"] = ([sessions.read_info(fake_list)], ("list",), True)
     answers[:] = [True]
     before_list = open(win.project_path, "rb").read()
@@ -3994,21 +4010,21 @@ def test_sessions(tmp, videos):
         def hook(dialog):
             dialog.list.sel_ = rows
             dialog.chkList.setChecked(list_on) if dialog.chkList else None
-            dialog.chkIni.setChecked(ini_on) if dialog.chkIni else None
+            dialog.chkSettings.setChecked(ini_on) if dialog.chkSettings else None
             dialog.chkChapters.setChecked(chapters_on) if dialog.chkChapters else None
         return hook
     W.QDialog.exec_result = 1
     W.QDialog.on_exec = pick([1])
     got = sessions_dialog.choose_sessions(None, "Restore", "prompt", infos3, with_parts=True)
-    check(got == ([infos3[1]], ("list", "ini", "chapters")), f"single selection with all three parts: {got}")
+    check(got == ([infos3[1]], ("list", "settings", "chapters")), f"single selection with all three parts: {got}")
     W.QDialog.on_exec = pick([1], list_on=False, chapters_on=False)
     got = sessions_dialog.choose_sessions(None, "Restore", "prompt", infos3, with_parts=True)
-    check(got == ([infos3[1]], ("ini",)), "only the settings")
+    check(got == ([infos3[1]], ("settings",)), "only the settings")
     W.QDialog.on_exec = pick([1], list_on=False, ini_on=False, chapters_on=False)
     check(sessions_dialog.choose_sessions(None, "Restore", "prompt", infos3, with_parts=True) is None, "no part chosen: None")
     W.QDialog.on_exec = pick([0, 2])
     got = sessions_dialog.choose_sessions(None, "Delete", "prompt", infos3, multi=True)
-    check(got == ([infos3[0], infos3[2]], ("ini", "list")), f"several sessions: {got}")
+    check(got == ([infos3[0], infos3[2]], ("settings", "list")), f"several sessions: {got}")
     W.QDialog.on_exec = pick([])
     check(sessions_dialog.choose_sessions(None, "Delete", "prompt", infos3, multi=True) is None, "nothing selected: None")
     W.QDialog.exec_result = 0
@@ -4017,12 +4033,12 @@ def test_sessions(tmp, videos):
     W.QDialog.exec_result = 1
     W.QDialog.on_exec = lambda d: setattr(d.list, "sel_", [1])
     got = sessions_dialog.choose_sessions(None, "Restore", "prompt", infos3, with_parts=True, with_backup=True)
-    check(got == ([infos3[1]], ("list", "ini", "chapters"), True), f"the check box for the backup is ticked at first: {got}")
+    check(got == ([infos3[1]], ("list", "settings", "chapters"), True), f"the check box for the backup is ticked at first: {got}")
     W.QDialog.on_exec = lambda d: (setattr(d.list, "sel_", [1]), d.chkBackup.setChecked(False))
     got = sessions_dialog.choose_sessions(None, "Restore", "prompt", infos3, with_parts=True, with_backup=True)
-    check(got == ([infos3[1]], ("list", "ini", "chapters"), False), "switched off")
+    check(got == ([infos3[1]], ("list", "settings", "chapters"), False), "switched off")
     W.QDialog.on_exec = lambda d: setattr(d.list, "sel_", [1])
-    check(sessions_dialog.choose_sessions(None, "Restore", "prompt", infos3, with_parts=True) == ([infos3[1]], ("list", "ini", "chapters")), "without the option: as before (no third value)")
+    check(sessions_dialog.choose_sessions(None, "Restore", "prompt", infos3, with_parts=True) == ([infos3[1]], ("list", "settings", "chapters")), "without the option: as before (no third value)")
     W.QDialog.exec_result, W.QDialog.on_exec = 1, None
     # a double click on a session: OK (when restoring one session), not when deleting several
     one = sessions_dialog.SessionDialog(None, "Restore", "prompt", infos3, False, True)
@@ -4048,7 +4064,7 @@ def origin_rgb_same(win, marked, rect) -> bool:
 
 
 def test_debug_package(tmp, videos):
-    """Deploy => Create debug package: cut values, DeLogo, reference logo, last search, an unchanged piece around the slider position, all as a folder and a zip;
+    """Help => Create debug package (Ctrl+Shift+F1): cut values, DeLogo, reference logo, last search, an unchanged piece around the slider position, all as a folder and a zip;
     the bar says during a search whether crop or the reference logo is used."""
     import json
     import zipfile
@@ -4072,7 +4088,7 @@ def test_debug_package(tmp, videos):
     first = seg.first_frame
     folder_base = os.path.join(tmp, "debugpkg", "debug")
     # --- the menu entry
-    check((win.mnuDeploy is None and not hasattr(win, "mnuDebug")) or (hasattr(win, "mnuDebug") and any(a[0] is win.mnuDebug for a in win.mnuDeploy.called("addAction"))), "the entry \"Create debug package\" is in the menu Deploy (public version: no menu, no entry; the key Ctrl+Shift+F1 stays)")
+    check(win.mnuDebug.shortcut().toString() == "Ctrl+Shift+F1" and win.mnuDebug in win.mnuHelp.actions_, "the entry \"Create debug package\" is in the menu Help, with the key Ctrl+Shift+F1 (no menu Deploy any more)")
     check("debug/" in open(os.path.join(ROOT, ".gitignore")).read().split(), ".gitignore lists debug/")
     # --- without a segment
     win.current = -1
@@ -4266,40 +4282,28 @@ def test_ini_tooltips_and_tools(tmp, videos):
     check([k for k in keys if k not in DEFAULT_TOOLTIPS] == [] and [k for k in DEFAULT_TOOLTIPS if k not in keys] == [], "a default text for each of them, and none without a parameter")
     check(all(DEFAULT_TOOLTIPS[k].strip() for k in keys), "no empty text")
     check(keys[:len(PROFILE_KEYS)] == list(PROFILE_KEYS), "the profile parameters come first")
-    # --- sync_tooltips
+    # --- the explanations are in the program, not in the settings file
     work = os.path.join(tmp, "tooltips")
     os.makedirs(work, exist_ok=True)
-    ini = os.path.join(work, "t.ini")
-    open(ini, "w", encoding="utf-8").write("[settings]\noptions=crop=\"72\"\n; a comment\n[ToolTipText]\ndescription=my own text\n; keep me\nfocus=old text of a dropped option\ncrop=Remove pixels\n[profiles]\nSD=scale=\"720:404\"\n")
+    ini = os.path.join(work, "t.json")
+    put_ini(ini, "[settings]\noptions=crop=\"72\"\n[ToolTipText]\ndescription=my own text\n[profiles]\nSD=scale=\"720:404\"\n")
     st = Settings(ini)
-    wanted = {k: DEFAULT_TOOLTIPS[k] for k in keys}
-    obsolete = tuple(REMOVED_OPTIONS - set(PROFILE_KEYS))
-    check(st.sync_tooltips(wanted, obsolete), "sync: something changed")
-    tips = dict(st.items("ToolTipText"))
-    check(set(tips) == set(keys) and tips["description"] == "my own text" and tips["crop"] == "Remove pixels" and "focus" not in tips, "all parameters are there, the texts that were there stay (also edited ones), the dropped option is gone")
-    st.save()
-    raw = open(ini, encoding="utf-8").read()
-    check("; keep me" in raw and "; a comment" in raw and 'options=crop="72"' in raw and raw.rstrip().endswith('SD=scale="720:404"'), "comments and the other sections are untouched")
-    check(raw.index("[ToolTipText]") < raw.index("[profiles]") and raw.index("batch=") < raw.index("[profiles]"), "the new lines are inside the section")
-    check(not Settings(ini).sync_tooltips(wanted, obsolete), "a second time: nothing to do")
-    open(ini, "w", encoding="utf-8").write("[settings]\noptions=\n")
-    st = Settings(ini)
-    st.sync_tooltips(wanted, obsolete)
-    check(set(dict(st.items("ToolTipText"))) == set(keys), "no section yet: it is created")
-    # --- migrate_tools
-    open(ini, "w", encoding="utf-8").write('[settings]\noptions=crop="0"\n[tools.linux]\n; optional: helper programs\navidemux=/opt/ad/avidemux.AppImage|/second\nvlc=/usr/bin/vlc|/second\n[profiles]\nSD=scale="1:1"\n')
-    st = Settings(ini)
-    check(st.migrate_tools() and "avidemux" not in st.options and st.options["vlc"] == "/usr/bin/vlc" and st.options["crop"] == "0", "vlc moves into the options (the first of several paths), avidemux is dropped")
-    check(st._section_range("tools.linux") is None and "[profiles]" in "\n".join(st._lines) and "optional: helper" not in "\n".join(st._lines), "the section is gone, with its comment")
-    check(not st.migrate_tools(), "a second time: nothing")
-    open(ini, "w", encoding="utf-8").write('[settings]\noptions=vlc="/mine"\n[tools.linux]\nvlc=/old\nffmpeg=/opt/ffmpeg\n')
-    st = Settings(ini)
-    st.migrate_tools()
-    check(st.options["vlc"] == "/mine" and st.items("tools.linux") == [("ffmpeg", "/opt/ffmpeg")], "an option that is set wins; a section with other keys stays with them")
-    open(ini, "w", encoding="utf-8").write('[settings]\noptions=\n[tools]\nvlc=/in/tools\n[tools.windows]\navidemux=C:\\ad.exe\n')
-    st = Settings(ini)
-    st.migrate_tools()
-    check(st.options["vlc"] == "/in/tools" and "avidemux" not in st.options and st._section_range("tools") is None and st._section_range("tools.windows") is None, "[tools] and [tools.windows], too")
+    check("ToolTipText" not in st.data and st.tooltip("crop") == DEFAULT_TOOLTIPS["crop"] and st.tooltip("nonexistent") == "", "tool tips come from the program")
+    # --- taking over an INI file (legacy_ini): vlc moves into the options, avidemux is dropped, profile names keep their case
+    import legacy_ini
+    d = legacy_ini.to_data('[settings]\noptions=crop="0"\n[tools.linux]\n; optional: helper programs\navidemux=/opt/ad/avidemux.AppImage|/second\nvlc=/usr/bin/vlc|/second\n[profiles]\nSD=scale="1:1"\n')
+    check(d["options"] == {"crop": "0", "vlc": "/usr/bin/vlc"} and list(d["profiles"]) == ["SD"], f"vlc moves into the options (the first of several paths), avidemux is dropped: {d['options']}")
+    d = legacy_ini.to_data('[settings]\noptions=vlc="/mine"\n[tools.linux]\nvlc=/old\nffmpeg=/opt/ffmpeg\n')
+    check(d["options"] == {"vlc": "/mine"}, "an option that is set wins")
+    d = legacy_ini.to_data('[settings]\noptions=\n[tools]\nvlc=/in/tools\n[tools.windows]\navidemux=C:\\ad.exe\n')
+    check(d["options"] == {"vlc": "/in/tools"}, "[tools] and [tools.windows], too")
+    d = legacy_ini.to_data('[settings]\noptions=crop="72" player="memory"\nbatch=~/MediaMaker.sh\nplayer=embed\ndialog_style=list\nvlc_args=--vout=xcb_x11\nhide_messages=abc|def\nlast=/x/y.ts\n'
+                           'copy_mode=on\nrecent_dirs=/a|/b||\n[known_files]\nsample%3D2.ts-1000=123,2,1.5\nbad=x\n[ToolTipText]\ncrop=c\n')
+    check(d["options"] == {"crop": "72", "player": "memory", "batch": "~/MediaMaker.sh", "dialog_style": "list", "vlc_args": "--vout=xcb_x11", "hide_messages": "abc|def"}
+          and d["last"] == "/x/y.ts" and d["copy_mode"] is True and d["recent_dirs"] == ["/a", "/b"] and d["known_files"] == {"sample=2.ts-1000": [123, 2, 1.5]}, f"old keys of [settings] move into the options, the rest is taken over: {d}")
+    check(legacy_ini.to_data("")["options"] == {} and legacy_ini.to_data("junk\n[x\n")["profiles"] == {}, "an empty or odd INI file gives empty settings")
+    cp = legacy_ini.to_data(b'[settings]\r\nlast=C:\\Videos\\caf\xe9.ts\r\n'.decode("cp1252"))
+    check(cp["last"] == "C:\\Videos\\caf\xe9.ts", "text in ANSI")
     # --- tool(): the option, otherwise the PATH
     st.set_options({"vlc": "~/v/vlc"})
     check(st.tool("vlc") == os.path.expanduser("~/v/vlc"), "tool(): the option (with ~)")
@@ -4309,41 +4313,38 @@ def test_ini_tooltips_and_tools(tmp, videos):
     check(dict(OPTION_GROUPS)["Tools"] == ("vlc", "terminal") and default_options()["terminal"] == "" and validate_options(default_options()) == [], "group Tools")
     from profiles import GROUP_TEXTS
     check("PATH" in GROUP_TEXTS["Tools"], "text of the group")
-    # --- an old INI file with the dropped option logo_rewind: option and help text are removed at the start
+    # --- an old INI file with the dropped option logo_rewind: the option is removed at the start
     w3 = os.path.join(tmp, "tooltips_rewind")
     os.makedirs(w3, exist_ok=True)
-    ini3 = os.path.join(w3, "MediaMaker.ini")
-    open(ini3, "w", encoding="utf-8").write('[settings]\noptions=crop="72" logo_rewind="1.8" step_end="40"\n[ToolTipText]\nlogo_rewind=old text\n')
+    ini3 = os.path.join(w3, "mediamaker.json")
+    put_ini(ini3, '[settings]\noptions=crop="72" logo_rewind="1.8" step_end="40"\n[ToolTipText]\nlogo_rewind=old text\n')
     win = make_window(w3)
     win.showEvent(None)
     gone = Settings(ini3)
-    check("logo_rewind" not in gone.options and gone.options["crop"] == "72" and gone.options["step_end"] == "40" and gone.get("ToolTipText", "logo_rewind") is None
-          and "logo_rewind" not in win.options, "old INI: logo_rewind is removed from options= and from [ToolTipText], the others stay")
-    # --- the window completes the INI file at the start and keeps what is there
+    check("logo_rewind" not in gone.options and gone.options["crop"] == "72" and gone.options["step_end"] == "40" and "logo_rewind" not in win.options, "old settings: logo_rewind is removed from the options, the others stay")
+    # --- the tool path of an old INI file
     w2 = os.path.join(tmp, "tooltips_window")
     os.makedirs(w2, exist_ok=True)
-    ini2 = os.path.join(w2, "MediaMaker.ini")
-    open(ini2, "w", encoding="utf-8").write('[settings]\noptions=crop="0"\n[ToolTipText]\ncrop=my words\nfocus=gone\n[tools.linux]\nvlc=/x/vlc\navidemux=/x/avidemux\n')
+    ini2 = os.path.join(w2, "mediamaker.json")
+    put_ini(ini2, '[settings]\noptions=crop="0"\n[ToolTipText]\ncrop=my words\nfocus=gone\n[tools.linux]\nvlc=/x/vlc\navidemux=/x/avidemux\n')
     win = make_window(w2)
     win.showEvent(None)
-    after = Settings(ini2)
-    check(set(dict(after.items("ToolTipText"))) == set(keys) and after.get("ToolTipText", "crop") == "my words" and after.get("ToolTipText", "focus") is None
-          and after.get("tools.linux", "avidemux") is None and win.options["vlc"] == "/x/vlc" and win.settings.tool("vlc") == "/x/vlc" and "avidemux" not in win.options, "at the start: help texts complete, tools moved")
-    # --- an old INI file with the options of Avidemux: they are removed at the start, with their help texts
+    check(win.options["vlc"] == "/x/vlc" and win.settings.tool("vlc") == "/x/vlc" and "avidemux" not in win.options, "at the start: the vlc of [tools.linux] is the option vlc")
+    # --- an old INI file with the options of Avidemux: they are removed at the start
     w4 = os.path.join(tmp, "tooltips_avidemux")
     os.makedirs(w4, exist_ok=True)
-    ini4 = os.path.join(w4, "MediaMaker.ini")
-    open(ini4, "w", encoding="utf-8").write('[settings]\noptions=crop="72" avidemux="/x/ad" cutpoint_avidemux="yes" vlc="/x/vlc"\n[ToolTipText]\navidemux=old text\ncutpoint_avidemux=old text\n')
+    ini4 = os.path.join(w4, "mediamaker.json")
+    put_ini(ini4, '[settings]\noptions=crop="72" avidemux="/x/ad" cutpoint_avidemux="yes" vlc="/x/vlc"\n[ToolTipText]\navidemux=old text\ncutpoint_avidemux=old text\n')
     win = make_window(w4)
     win.showEvent(None)
     gone = Settings(ini4)
-    check("avidemux" not in gone.options and "cutpoint_avidemux" not in gone.options and gone.options["crop"] == "72" and gone.options["vlc"] == "/x/vlc"
-          and gone.get("ToolTipText", "avidemux") is None and gone.get("ToolTipText", "cutpoint_avidemux") is None and "avidemux" not in win.options, "old INI: the options of Avidemux and their help texts are removed, the others stay")
+    check("avidemux" not in gone.options and "cutpoint_avidemux" not in gone.options and gone.options["crop"] == "72" and gone.options["vlc"] == "/x/vlc" and "avidemux" not in win.options,
+          "old settings: the options of Avidemux are removed, the others stay")
     first_version = open(ini2, "rb").read()
     win2 = make_window(w2)
     win2.showEvent(None)
     check(open(ini2, "rb").read() == first_version, "the next start does not change the file")
-    print("INI help texts and tools: OK (every parameter, sync, migration of [tools.linux], group Tools)")
+    print("Tool tips and tools: OK (every parameter, taking over an INI file, group Tools)")
 
 
 def test_delete_files(tmp, videos):
@@ -4711,52 +4712,47 @@ def test_renamed_option(tmp, videos):
     from settings import DEFAULT_TOOLTIPS, Settings, default_options
     check(RENAMED_OPTIONS == {"overlap": "dedup", "border_tol": "tolerance"} and default_options()["dedup"] == "400" and "overlap" not in default_options() and "overlap" not in DEFAULT_TOOLTIPS, "dedup replaces overlap")
     check(dict(OPTION_GROUPS)["Seeking"].count("dedup") == 1 and "overlap" not in dict(OPTION_GROUPS)["Seeking"], "in the group Seeking")
-    check(DEFAULT_TOOLTIPS["dedup"] == "Max. number of frames examined during duplicate scene removal search (menu Edit => Dedup scene)", "the help text as in the VB6 INI file")
+    check(DEFAULT_TOOLTIPS["dedup"] == "Max. number of frames examined during duplicate scene removal search (menu Tools => Dedup scene)", "the help text as in the VB6 INI file")
     check(len(validate_options({"dedup": "abc"})) == 1 and len(validate_options({"dedup": "-1"})) == 1 and validate_options({"dedup": "250"}) == [], "checking of the value")
     # --- an old INI file with overlap
     work = os.path.join(tmp, "renamed1")
     os.makedirs(work, exist_ok=True)
-    ini = os.path.join(work, "MediaMaker.ini")
-    open(ini, "w", encoding="utf-8").write('[settings]\noptions=crop="72" overlap="300" step_end="40"\n[ToolTipText]\noverlap=Max. number of frames tried during segment overlap search\n')
+    ini = os.path.join(work, "mediamaker.json")
+    put_ini(ini, '[settings]\noptions=crop="72" overlap="300" step_end="40"\n[ToolTipText]\noverlap=Max. number of frames tried during segment overlap search\n')
     win = make_window(work)
     win.showEvent(None)
     st = Settings(ini)
     check(st.options.get("dedup") == "300" and "overlap" not in st.options and st.options["crop"] == "72" and st.options["step_end"] == "40" and win.options["dedup"] == "300",
           "old INI: the value of overlap moves to dedup, the other options stay")
-    check(st.get("ToolTipText", "overlap") is None and st.get("ToolTipText", "dedup") == DEFAULT_TOOLTIPS["dedup"], "the old help text is gone, the new one is there")
     first_version = open(ini, "rb").read()
     make_window(work).showEvent(None)
     check(open(ini, "rb").read() == first_version, "the next start does not change the file")
     # --- border_tol is called tolerance now; ui_scale (tried and dropped) disappears
     work3 = os.path.join(tmp, "renamed3")
     os.makedirs(work3, exist_ok=True)
-    ini3 = os.path.join(work3, "MediaMaker.ini")
-    open(ini3, "w", encoding="utf-8").write('[settings]\noptions=crop="72" border_tol="7" ui_scale="125"\n[ToolTipText]\nborder_tol=old text\n')
+    ini3 = os.path.join(work3, "mediamaker.json")
+    put_ini(ini3, '[settings]\noptions=crop="72" border_tol="7" ui_scale="125"\n[ToolTipText]\nborder_tol=old text\n')
     make_window(work3).showEvent(None)
     st3 = Settings(ini3)
-    check(st3.options.get("tolerance") == "7" and "border_tol" not in st3.options and "ui_scale" not in st3.options and st3.get("ToolTipText", "border_tol") is None
-          and st3.get("ToolTipText", "tolerance") == DEFAULT_TOOLTIPS["tolerance"], f"border_tol -> tolerance (value and help text), ui_scale is dropped: {st3.options}")
+    check(st3.options.get("tolerance") == "7" and "border_tol" not in st3.options and "ui_scale" not in st3.options,
+          f"border_tol -> tolerance, ui_scale is dropped: {st3.options}")
     # --- both names: the new one wins
     work2 = os.path.join(tmp, "renamed2")
     os.makedirs(work2, exist_ok=True)
-    ini2 = os.path.join(work2, "MediaMaker.ini")
-    open(ini2, "w", encoding="utf-8").write('[settings]\noptions=overlap="300" dedup="500"\n')
+    ini2 = os.path.join(work2, "mediamaker.json")
+    put_ini(ini2, '[settings]\noptions=overlap="300" dedup="500"\n')
     make_window(work2).showEvent(None)
     check(Settings(ini2).options.get("dedup") == "500" and "overlap" not in Settings(ini2).options, "overlap and dedup: dedup stays, overlap goes")
     # --- the VB6 INI file with dedup (sample from the VB6 program after the renaming), read as it is
     work3 = os.path.join(tmp, "renamed3")
     os.makedirs(work3, exist_ok=True)
-    ini3 = os.path.join(work3, "MediaMaker.ini")
-    shutil.copy(os.path.join(HERE, "sample_MediaMaker_dedup.ini"), ini3)
-    raw_before = open(ini3, "rb").read().decode("latin-1")
+    ini3 = os.path.join(work3, "mediamaker.json")
+    copy_ini(os.path.join(HERE, "sample_MediaMaker_dedup.ini"), ini3)
     win3 = make_window(work3)
     win3.showEvent(None)
     st3 = Settings(ini3)
-    raw_after = open(ini3, "rb").read().decode("latin-1")
-    check(win3.options["dedup"] == "400" and "overlap" not in st3.options and st3.get("ToolTipText", "dedup") == "Max. number of frames examined during duplicate scene removal search (menu Edit => Dedup scene)",
-          "VB6 INI with dedup: value and help text are kept")
-    check(all(line in raw_after for line in ("[tools.64]", "[tools.32]", "[tools.wine]", 'avi="odmlType=1"', "ffmpeg=D:\\USERDATA\\VB\\ffmpeg64\\ffmpeg.exe")),
-          "the sections and keys of the VB6 program (tools, avi, mp4) are left alone")
+    check(win3.options["dedup"] == "400" and "overlap" not in st3.options,
+          "VB6 INI with dedup: the value is kept")
     check(len(st3.profiles) == 11 and "pad" not in st3.options and "focus" not in st3.options, "the profiles are there, pad and focus left the options")
     print("Renamed option dedup: OK (default, group, help text, old INI, both names, VB6 INI)")
 
@@ -4967,7 +4963,7 @@ def test_import_job(tmp, videos):
     check(len(one.called("accept")) == 1, "a double click on a job is OK")
     # --- File => Import
     script_path = win.batch_path()
-    check(script_path == os.path.splitext(win.settings.path)[0] + ".sh", "the batch file lies next to the INI file")
+    check(script_path == os.path.join(os.path.expanduser("~"), version.BATCH_NAME), "the batch file lies in the home folder")
     win.messages.clear()
     win.mnuImport_Click()
     check(win.messages[-1] == "No batch file found.", "no batch file: message")
@@ -5174,7 +5170,7 @@ def test_copy_mode(tmp, videos):
     win.mnuCopyMode.setChecked(True)
     win.mnuCopyMode_Click()
     win.mnuCopyMode.setChecked(False)
-    check("copy" not in " ".join(open(win.settings.path, encoding="utf-8").read().lower().split("options=")[1].split("\n")[0:1]) and "copy" not in win.options, "not saved in the options")
+    check("copy" not in " ".join(json.load(open(win.settings.path, encoding="utf-8"))["options"]).lower() and "copy" not in win.options, "not saved in the options")
     # --- saving for real
     win.mnuCopyMode.setChecked(True)
     result = os.path.join(tmp, "copywin", "cut.mkv")
@@ -5282,7 +5278,7 @@ def test_chapters(tmp, videos):
           and not chapters.is_valid(";FFMETADATA1\n", [a, b]) and not chapters.is_valid(text, []), "reading it, validity")
     # --- the place; the editor
     path = win.chapters_path()
-    check(path == os.path.splitext(win.settings.path)[0] + ".chapters" and not os.path.exists(path), "the file lies next to the INI file; there is none at first")
+    check(path == os.path.join(os.path.dirname(win.settings.path), version.CHAPTERS_NAME) and not os.path.exists(path), "the file lies next to the settings file; there is none at first")
     win.segments.clear()
     win.mnuChapters_Click()
     check(win.messages[-1] == "There are no segments in the list.", "no segments: message")
@@ -5601,15 +5597,15 @@ def test_chapters(tmp, videos):
     plain = win.make_session("without chapters")
     check(not plain.has_chapters, "a session without chapters")
     win.choose_session = lambda title, prompt, infos, multi=False, with_parts=False, with_backup=False, backup_default=True: chosen_session
-    chosen_session = ([first], ("list", "ini", "chapters"), False)
+    chosen_session = ([first], ("list", "settings", "chapters"), False)
     asked.clear()
     win.ask = lambda text: (asked.append(text), True)[1]
     win.mnuRestoreSession_Click()
-    check(win.chapters_valid() and chapters.parse_titles(win.chapters_text()) == ["Kept A", "Kept B"] and len(win.segments) == 2 and "segment list and settings (INI file) and chapters" in asked[0],
+    check(win.chapters_valid() and chapters.parse_titles(win.chapters_text()) == ["Kept A", "Kept B"] and len(win.segments) == 2 and "segment list and settings and chapters" in asked[0],
           "restoring the list, the settings and the chapters: the chapters are back")
     win.segments.pop()
     win._save()
-    chosen_session = ([first], ("list", "ini"), False)
+    chosen_session = ([first], ("list", "settings"), False)
     win.mnuRestoreSession_Click()
     check(len(win.segments) == 2 and not os.path.exists(path), "restoring without the chapters: the list is back, there are no chapters")
     chosen_session = ([first], ("chapters",), False)
@@ -5618,7 +5614,7 @@ def test_chapters(tmp, videos):
     win.messages.clear()
     win.mnuRestoreSession_Click()
     check(not os.path.exists(path) and text_warning in win.messages, "only the chapters, but the list is another one: they do not fit and are deleted, with the warning")
-    chosen_session = ([plain], ("list", "ini", "chapters"), False)
+    chosen_session = ([plain], ("list", "settings", "chapters"), False)
     win.mnuRestoreSession_Click()
     check(len(win.segments) == 1 and not os.path.exists(path) and "could not be restored" not in win.messages[-1], "a session without chapters: nothing to restore, no error")
     print("Chapters: OK (file, signature, editor, validity, saving, copy mode, batch file, import, sessions)")
@@ -5725,16 +5721,16 @@ def test_copy_mode_batch(tmp, videos):
     check(not off.copy_mode and json.loads(zipfile.ZipFile(off.path).read("session.json"))["copy_mode"] is False and "[copy mode]" not in off.describe(), "and one without")
     win.choose_session = lambda title, prompt, infos, multi=False, with_parts=False, with_backup=False, backup_default=True: chosen
     win.ask = lambda text: True
-    chosen = ([on], ("list", "ini"), False)
+    chosen = ([on], ("list", "settings"), False)
     win.mnuRestoreSession_Click()
     check(win.mnuCopyMode.isChecked() and win.messages[-1].endswith(win.COPY_NOTICE.format(what="this session")), f"restoring a copy mode session: copy mode is on, the note is in the message: {win.messages[-1][-80:]!r}")
     win.mnuRestoreSession_Click()
     check(win.mnuCopyMode.isChecked() and "switched ON" not in win.messages[-1], "restoring it again: it was on already, no note")
-    chosen = ([off], ("list", "ini"), False)
+    chosen = ([off], ("list", "settings"), False)
     win.mnuRestoreSession_Click()
     check(not win.mnuCopyMode.isChecked() and "switched ON" not in win.messages[-1], "restoring one without copy mode: copy mode is off, no note")
     win.mnuCopyMode.setChecked(True)
-    chosen = ([off], ("ini",), False)
+    chosen = ([off], ("settings",), False)
     win.mnuRestoreSession_Click()
     check(win.mnuCopyMode.isChecked(), "only the settings are restored: copy mode stays as it is (it belongs to the list)")
     # an old session (made before this version) has no entry: copy mode off
@@ -5748,7 +5744,7 @@ def test_copy_mode_batch(tmp, videos):
                 data = json.dumps(manifest).encode("utf-8")
             zout.writestr(item, data)
     old = sessions.read_info(old_path)
-    chosen = ([old], ("list", "ini"), False)
+    chosen = ([old], ("list", "settings"), False)
     win.mnuRestoreSession_Click()
     check(not old.copy_mode and not win.mnuCopyMode.isChecked(), "a session without the entry (an old one): copy mode is off")
     print("Copy mode in the batch file and sessions: OK (script, real runs, import, sessions, notes)")
@@ -5759,7 +5755,7 @@ def test_copy_mode_remembered(tmp, videos):
     import sessions
     from PySide6 import QtCore as QC
     from mediaprobe import first_frame_number
-    text_of = lambda path: open(path, encoding="utf-8").read()
+    jd = lambda path: json.load(open(path, encoding="utf-8"))
 
     def start(work, **kwargs):
         os.makedirs(work, exist_ok=True)
@@ -5775,26 +5771,26 @@ def test_copy_mode_remembered(tmp, videos):
     win = start(work)
     ini = win.settings.path
     before = open(ini, "rb").read()
-    check(win.settings.copy_mode is False and win.settings.set_copy_mode(False) is False and open(ini, "rb").read() == before and "\ncopy_mode=" not in text_of(ini),
+    check(win.settings.copy_mode is False and win.settings.set_copy_mode(False) is False and open(ini, "rb").read() == before and jd(ini)["copy_mode"] is False,
           "nothing is written as long as copy mode is off and was never on: the INI file of someone who does not use it stays as it is")
     check(not win.mnuCopyMode.isChecked() and win.messages == [], "a start without the entry: off, no note")
     # --- switching on: remembered at once
     win.ask = lambda text: True
     win.mnuCopyMode.setChecked(True)
     win.mnuCopyMode_Click()
-    check(Settings(ini).copy_mode is True and "\ncopy_mode=on\n" in text_of(ini) and 'options=' in text_of(ini), "switched on: written at once, in [settings], not among the options")
+    check(Settings(ini).copy_mode is True and jd(ini)["copy_mode"] is True and "options" in jd(ini), "switched on: written at once, next to the options, not among them")
     check("copy_mode" not in Settings(ini).options, "(not an option)")
     # --- the next start: on again, with the note
     again = start(work)
     check(again.mnuCopyMode.isChecked() and again.messages == [again.COPY_NOTICE.format(what="the last run")] and
           again.messages[0].startswith("Attention: copy mode is switched ON now (the last run was made in copy mode), hence activating output file creation without re-encoding. A single video can be cut at a keyframe or several "
                                        "are joined in full length, with or without chapters;"), f"the next start: copy mode is on and the note says so: {again.messages!r}")
-    check(again.messages[0].endswith("the output profile are ignored.\n\nTo enable re-encoding, switch copy mode off in the Edit menu."), "a blank line before the last sentence")
+    check(again.messages[0].endswith("the output profile are ignored.\n\nTo enable re-encoding, switch copy mode off in the Config menu."), "a blank line before the last sentence")
     # --- switching off: confirmed, remembered
     again.messages.clear()
     again.mnuCopyMode.setChecked(False)
     again.mnuCopyMode_Click()
-    check(again.messages == ["Copy mode is switched off."] and Settings(ini).copy_mode is False and "\ncopy_mode=off\n" in text_of(ini), "switched off: the message, and 'off' is written")
+    check(again.messages == ["Copy mode is switched off."] and Settings(ini).copy_mode is False and jd(ini)["copy_mode"] is False, "switched off: the message, and 'off' is written")
     third = start(work)
     check(not third.mnuCopyMode.isChecked() and third.messages == [], "the start after that: off, no note")
     # --- declining the question when switching on: nothing changes, nothing is written
@@ -5811,7 +5807,7 @@ def test_copy_mode_remembered(tmp, videos):
     check(Settings(win2.settings.path).copy_mode is True, "ending the program: the state is saved")
     # --- a new job starts without copy mode, and that is remembered too
     fresh = start(work2, fresh=True)
-    check(not fresh.mnuCopyMode.isChecked() and fresh.messages == [] and Settings(fresh.settings.path).copy_mode is False and "\ncopy_mode=off\n" in text_of(fresh.settings.path),
+    check(not fresh.mnuCopyMode.isChecked() and fresh.messages == [] and Settings(fresh.settings.path).copy_mode is False and jd(fresh.settings.path)["copy_mode"] is False,
           "a new job: off, no note, 'off' written")
     # --- sessions: the state of the program counts, not the entry in the INI file that is put back
     win3 = seek_window(tmp, videos, ("sample2.ts",), workdir="cmrem3", first_fn=first_frame_number)
@@ -5821,10 +5817,10 @@ def test_copy_mode_remembered(tmp, videos):
     win3.mnuCopyMode.setChecked(True)
     win3.mnuCopyMode_Click()
     win3.choose_session = lambda title, prompt, infos, multi=False, with_parts=False, with_backup=False, backup_default=True: chosen
-    chosen = ([off_session], ("ini",), False)
+    chosen = ([off_session], ("settings",), False)
     win3.mnuRestoreSession_Click()
-    check(win3.mnuCopyMode.isChecked() and Settings(win3.settings.path).copy_mode is True, "only the settings are restored (the session's INI file has no entry): copy mode stays on, and 'on' is in the file again")
-    chosen = ([off_session], ("list", "ini"), False)
+    check(win3.mnuCopyMode.isChecked() and Settings(win3.settings.path).copy_mode is True, "only the settings are restored (the session's settings have no entry): copy mode stays on, and 'on' is in the file again")
+    chosen = ([off_session], ("list", "settings"), False)
     win3.mnuRestoreSession_Click()
     check(not win3.mnuCopyMode.isChecked() and Settings(win3.settings.path).copy_mode is False, "the list is restored too: the session was made without copy mode, so it is off, and 'off' is written")
     print("Copy mode remembered: OK (written only on change, next start with the note, switching off, new job, end of program, sessions)")
@@ -5861,7 +5857,7 @@ def test_copy_notice(tmp, videos):
     win.messages.clear()
     win.notice_keep = False
     win.copy_notice("the job")
-    check(win.messages == [win.COPY_NOTICE.format(what="the job")] and win.options["copy_mode_notice"] == "off" and 'copy_mode_notice="off"' in text_of(win.settings.path),
+    check(win.messages == [win.COPY_NOTICE.format(what="the job")] and win.options["copy_mode_notice"] == "off" and json.load(open(win.settings.path, encoding="utf-8"))["options"]["copy_mode_notice"] == "off",
           "unticked: this time it is shown, and the option is off now, also in the INI file")
     win.messages.clear()
     win.copy_notice("the job")
@@ -5881,7 +5877,7 @@ def test_copy_notice(tmp, videos):
     # (1) the start of the program
     work = os.path.join(tmp, "cnotice")
     ini = win.settings.path
-    win.settings.set("settings", "copy_mode", "on")
+    win.settings.data["copy_mode"] = True
     win.settings.save()
     started = make_window(work)
     QC.QTimer.pending.clear()
@@ -5907,7 +5903,7 @@ def test_copy_notice(tmp, videos):
     w2.mnuCopyMode.setChecked(True)
     on = w2.make_session("with copy mode")
     w2.mnuCopyMode.setChecked(False)
-    w2.choose_session = lambda title, prompt, infos, multi=False, with_parts=False, with_backup=False, backup_default=True: ([on], ("list", "ini"), False)
+    w2.choose_session = lambda title, prompt, infos, multi=False, with_parts=False, with_backup=False, backup_default=True: ([on], ("list", "settings"), False)
     w2.settings.set_option("copy_mode_notice", "off")
     w2.settings.save()
     w2.messages.clear()
@@ -6133,31 +6129,106 @@ def test_paused_preview(tmp, videos):
 
 
 def test_shortcuts(tmp, videos):
-    """The shortcuts of the menus: Dedup scene has Ctrl+V (the hidden Save as AVI gave it up), no shortcut is used twice, and the menus show them in English (Ctrl, not Strg)."""
+    """The shortcuts of the menus (mediamaker.SHORTCUTS): the new table is applied, the old keys of the form are gone (Ctrl+V of the hidden Save as AVI, Ctrl+C, Ctrl+F8 ...), no shortcut is used
+    twice, and the menus show them in English (Ctrl, not Strg)."""
     from PySide6 import QtGui
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="shortcutwin")
     actions = {name: a for name, a in vars(win).items() if isinstance(a, QtGui.QAction)}
     keys = {name: a.shortcut().toString() for name, a in actions.items() if not a.shortcut().isEmpty()}
-    check(keys["mnuDeDup"] == "Ctrl+V" and "mnuSaveAVI" not in keys and keys["mnuSaveMP4"] == "Ctrl+S", f"Dedup scene Ctrl+V, the hidden Save as AVI has none, Save as Ctrl+S: {keys.get('mnuDeDup')}")
+    import mediamaker
+    check(keys == {n: k.replace("Del", "Del") for n, k in mediamaker.frmMain.SHORTCUTS.items() if n in actions} and "mnuSaveAVI" not in keys and "mnuCalcAudio" not in keys,
+          f"every entry has the key of the table, the hidden ones have none: {sorted(set(keys.items()) ^ set((n, k) for n, k in mediamaker.frmMain.SHORTCUTS.items() if n in actions))}")
+    check((keys["mnuDeDup"], keys["mnuEnd"], keys["mnuNext"], keys["mnuCutPoints"], keys["mnuCancel"], keys["mnuSaveMP4"]) == ("F7", "F5", "F6", "F8", "Esc", "Ctrl+S"), "F5 to F8 for the analysis, Esc cancels, Ctrl+S saves")
     used = {}
     for name, key in keys.items():
         used.setdefault(key, []).append(name)
     check(all(len(names) == 1 for names in used.values()), f"no shortcut is used by two entries: {[n for n in used.values() if len(n) > 1]}")
     check(all(a.text().endswith("\t" + keys[name]) and a.text().count("\t") == 1 and "Strg" not in a.text() for name, a in actions.items() if name in keys),
           f"every entry with a shortcut shows it in English by hand: {[a.text() for n, a in actions.items() if n in keys][:3]}")
-    check(actions["mnuDeDup"].text() == "Dedup scene\tCtrl+V" and actions["mnuOpen"].text().split("\t")[1] == "Ctrl+O", "(for example)")
+    check(actions["mnuDeDup"].text() == "&Dedup scene\tF7" and actions["mnuOpen"].text().split("\t")[1] == "Ctrl+O", "(for example)")
     import vbqt
     vbqt.english_shortcuts(win)
-    check(actions["mnuDeDup"].text() == "Dedup scene\tCtrl+V", "a second run does not add the text again")
-    print("Shortcuts: OK (Dedup scene Ctrl+V, none twice, English)")
+    check(actions["mnuDeDup"].text() == "&Dedup scene\tF7", "a second run does not add the text again")
+    print("Shortcuts: OK (the table, none twice, English)")
 
 
 def test_command_icons(tmp, videos):
-    """The symbols of the column of buttons are larger than Qt's default (VB6 drew them nearly as large as the button)."""
+    """The symbols of the columns of buttons are larger than Qt's default (VB6 drew them nearly as large as the button)."""
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="iconwin")
-    sizes = [(b.called("setIconSize")[-1][0].width(), b.called("setIconSize")[-1][0].height()) for b in win.cmdCommand]
-    check(len(sizes) == 7 and set(sizes) == {(22, 22)} and win.COMMAND_ICON_SIZE < 25, f"all 7 buttons (25 x 25 px) show their symbol at 22 x 22 px: {sizes}")
+    sizes = [(b.called("setIconSize")[-1][0].width(), b.called("setIconSize")[-1][0].height()) for b in [*win.cmdCommand, *win.new_buttons]]
+    check(len(sizes) == 13 and set(sizes) == {(22, 22)} and win.COMMAND_ICON_SIZE < 25, f"all 13 buttons (25 x 25 px) show their symbol at 22 x 22 px: {sizes}")
     print("Symbols of the buttons: OK (22 x 22)")
+
+
+def test_button_grid(tmp, videos):
+    """The two columns of buttons between the list and the preview lie on one grid (the rows have the same y in both), the groups are separated by thin lines in the gaps, every button has
+    its symbol and a tooltip with its key, the buttons and the entries of the menu Segment do the same, and the keys of the buttons work."""
+    from PIL import Image
+    import mediamaker
+    win = seek_window(tmp, videos, ("sample2.ts",), workdir="gridwin")
+    geo = lambda w: w.called("setGeometry")[-1][:2]
+    a, b = win.COLUMN_A, win.COLUMN_B
+    left = {"remove": win.cmdCommand[0], "up": win.cmdCommand[1], "down": win.cmdCommand[2], "duplicate": win.cmdCommand[4], "crop": win.cmdCommand[5], "delogo": win.cmdCommand[6],
+            "reference": win.cmdLogo, "clear": win.cmdCommand[3]}
+    check({k: geo(w) for k, w in left.items()} == {"remove": (a, 0), "up": (a, 32), "down": (a, 64), "duplicate": (a, 96), "crop": (a, 128), "delogo": (a, 160), "reference": (a, 192), "clear": (a, 256)},
+          f"first column: {({k: geo(w) for k, w in left.items()})}")
+    check(geo(win.cmdMediaInfo) == (b, 192) and win.cmdMediaInfo.called("setText") == [] and win.cmdMediaInfo not in win.new_buttons and win.cmdMediaInfo not in win.edit_controls()
+          and win.cmdMediaInfo.called("setToolTip")[-1] == ("Media info of selected segment (Ctrl+K)",), "the button M (Media info) lies right of L, and it works while saving")
+    infos = []
+    win.mnuMediaInfo_Click = lambda: infos.append(1)
+    win.cmdMediaInfo.click()
+    check(infos == [1], "the button M calls Media info")
+    right = {n: geo(getattr(win, n)) for n in ("cmdEndAd", "cmdNextAd", "cmdDedup", "cmdCutPoint", "cmdAutoCrop", "cmdRemoveLogo")}
+    check(right == {"cmdEndAd": (b, 0), "cmdNextAd": (b, 32), "cmdDedup": (b, 64), "cmdCutPoint": (b, 96), "cmdAutoCrop": (b, 128), "cmdRemoveLogo": (b, 160)}, f"second column: {right}")
+    check(geo(win.cmdAutoCrop)[1] == geo(win.cmdCommand[5])[1] and geo(win.cmdRemoveLogo)[1] == geo(win.cmdCommand[6])[1],
+          "Auto crop lies beside Crop and RemoveLogo beside DeLogo (same row)")
+    check(all(w.called("setGeometry")[-1][2:] == (25, 25) for w in [*left.values(), *win.new_buttons, win.cmdMediaInfo]), "all buttons are 25 x 25")
+    check([l.called("setGeometry")[-1] for l in win.group_lines] == [(a, 124, b + 25 - a, 2), (a, 252, b + 25 - a, 2)],
+          f"two lines in the gaps (not in a row): {[l.called('setGeometry')[-1] for l in win.group_lines]}")
+    check(win.lvwSegments.called("setGeometry")[-1] == (0, 0, 473, 289) and 473 + 7 == a, "the list is narrower by one column")
+    for attribute, icon, *_ in mediamaker.frmMain.NEW_BUTTONS:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icons", icon)
+        check(os.path.exists(path) and Image.open(path).size == (64, 64) and Image.open(path).mode == "RGBA", f"the symbol {icon} is there (64 x 64, transparent)")
+        check(getattr(win, attribute).called("setIcon")[-1][0]._args[0] == path, f"{attribute} has it")
+    tips = {n: getattr(win, n).called("setToolTip")[-1][0] for n in ("cmdEndAd", "cmdNextAd", "cmdDedup", "cmdCutPoint", "cmdAutoCrop", "cmdRemoveLogo")}
+    check(tips["cmdEndAd"] == "Seek end of commercial (F5)" and tips["cmdCutPoint"] == "Analyze cut point (F8)" and tips["cmdAutoCrop"] == "Auto crop (Ctrl+Shift+A)"
+          and tips["cmdRemoveLogo"] == "Open/close RemoveLogo dialog (Ctrl+Shift+L)", f"the tooltips name the key: {tips}")
+    check(win.cmdCommand[0].called("setToolTip")[-1] == ("Remove selected segment (Del)",) and win.cmdCommand[3].called("setToolTip")[-1] == ("Clear the list (Ctrl+W)",)
+          and win.cmdLogo.called("setToolTip")[-1] == ("Create reference logo from current frame (Ctrl+Alt+L)",), "the old buttons too")
+    check(win.logo_tooltip.normal == "Open/close DeLogo dialog (Ctrl+L)" and win.logo_tooltip.with_shift == "Open/close RemoveLogo dialog (Ctrl+Shift+L)", "DeLogo: Shift shows the RemoveLogo text")
+    check(win.arrange_buttons() is None and len(win.new_buttons) == 6, "a second call changes nothing")
+    # --- the buttons call the handlers of the menu entries
+    calls = []
+    for name in ("mnuEnd_Click", "mnuNext_Click", "mnuDeDup_Click", "mnuCutPoints_Click", "mnuAutoCrop_Click", "cmdRemoveLogo_Click"):
+        setattr(win, name, lambda n=name: calls.append(n))
+    for n in ("cmdEndAd", "cmdNextAd", "cmdDedup", "cmdCutPoint", "cmdAutoCrop", "cmdRemoveLogo"):
+        getattr(win, n).click()
+    check(calls == ["mnuEnd_Click", "mnuNext_Click", "mnuDeDup_Click", "mnuCutPoints_Click", "mnuAutoCrop_Click", "cmdRemoveLogo_Click"], f"six buttons, six handlers: {calls}")
+    # --- the entries of the menu Segment do what the buttons do
+    del win.__dict__["cmdRemoveLogo_Click"]
+    done = []
+    win.cmdCommand_Click = lambda i: done.append(i)
+    win.cmdLogo_Click = lambda: done.append("L")
+    win.logo_filter = lambda remove: done.append(("logo", remove))
+    for name in ("mnuRemoveSeg", "mnuMoveUp", "mnuMoveDown", "mnuDuplicate", "mnuCrop", "mnuDeLogo", "mnuRemoveLogo", "mnuRefLogo"):
+        getattr(win, name).triggered.emit(False)
+    check(done == [0, 1, 2, 4, 5, ("logo", False), ("logo", True), "L"], f"the entries of the menu Segment call what the buttons call: {done}")
+    # --- RemoveLogo without a segment: said, not done; with Shift+click on DeLogo as before
+    win.logo_filter = lambda remove: done.append(("logo2", remove))
+    win.current = -1
+    win.messages.clear()
+    win.mnuRemoveLogo.triggered.emit(False)
+    check(win.messages == ["Please select a video segment first."], f"the entry without a selected segment: {win.messages}")
+    win.cmdRemoveLogo_Click()
+    check(("logo2", True) not in done, "the button RemoveLogo does nothing without a selected segment")
+    win.current = 0
+    win.cmdCommand_Click = type(win).cmdCommand_Click.__get__(win)
+    win.mouse_shift = True
+    win.cmdCommand_Click(6)
+    win.mouse_shift = False
+    win.cmdCommand_Click(6)
+    check(done[-2:] == [("logo2", True), ("logo2", False)], f"Shift + click on DeLogo is RemoveLogo, as before: {done[-2:]}")
+    print("Button grid: OK (two columns on one grid, lines in the gaps, symbols, tooltips, menu Segment)")
 
 
 def make_multitrack_source(tmp: str) -> str:
@@ -6560,31 +6631,19 @@ def test_multitrack_window(tmp, videos):
     check(any(i.tracks == picked["choice"].options() for i in infos), f"the session keeps the choice: {[i.tracks for i in infos]}")
     win.track_choice = None
     chosen = next(i for i in infos if i.tracks)
-    win.choose_session = lambda title, prompt, infos, multi=False, with_parts=False, with_backup=False, backup_default=True: ([chosen], ("list", "ini"), False)
+    win.choose_session = lambda title, prompt, infos, multi=False, with_parts=False, with_backup=False, backup_default=True: ([chosen], ("list", "settings"), False)
     win.mnuRestoreSession_Click()
     check(win.track_choice == picked["choice"], "restoring a session brings the choice back with the list")
     # --- old options (multilanguage, subtitle) become multitrack = on, and are removed
     for number, old, expected in ((1, 'multilanguage="True" subtitle="0"', "on"), (2, 'multilanguage="False" subtitle="2"', "on"), (3, 'multilanguage="False" subtitle="0"', None)):
         w = os.path.join(tmp, f"mtold{number}")
         os.makedirs(w, exist_ok=True)
-        ini = os.path.join(w, "MediaMaker.ini")
-        open(ini, "w", encoding="utf-8").write(f'[settings]\noptions=crop="72" {old}\n')
+        ini = os.path.join(w, "mediamaker.json")
+        put_ini(ini, f'[settings]\noptions=crop="72" {old}\n')
         make_window(w).showEvent(None)
         raw = Settings(ini).options
         check(raw.get("multitrack") == expected and "multilanguage" not in raw and "subtitle" not in raw and raw["crop"] == "72", f"old INI ({old}): multitrack is {raw.get('multitrack')}, the old options are gone")
-    # --- the help texts: an old default text in an INI file is replaced (no "next to the INI file" for batch any more), an edited one stays
-    from settings import OUTDATED_TOOLTIPS
-    number = 3
-    for key in ("multitrack", "batch", "search_pictures", "logo_conf"):
-        for text, expected in [(o, DEFAULT_TOOLTIPS[key]) for o in OUTDATED_TOOLTIPS[key]] + [("my own words", "my own words")]:
-            number += 1
-            w = os.path.join(tmp, f"mttip{number}")
-            os.makedirs(w, exist_ok=True)
-            ini = os.path.join(w, "MediaMaker.ini")
-            open(ini, "w", encoding="utf-8").write(f"[settings]\noptions=crop=\"72\"\n[ToolTipText]\n{key}={text}\n")
-            make_window(w).showEvent(None)
-            check(Settings(ini).get("ToolTipText", key) == expected, f"help text of {key} in the INI file: {'old default replaced' if text != 'my own words' else 'edited text stays'}")
-    check("next to the INI file" not in DEFAULT_TOOLTIPS["batch"], "the new text of batch does not say 'next to the INI file'")
+    check("next to the INI file" not in DEFAULT_TOOLTIPS["batch"], "the text of batch does not say 'next to the INI file'")
     print("Multitrack in the window: OK (dialog, Cancel, job, batch file with bash, import, sessions, old options)")
 
 
@@ -6865,12 +6924,14 @@ def test_search_pictures(tmp, videos):
 
     flags = []
     infos = []
+    sliders = []
 
     def fake_border(path, n, fps, opts, on_image=None):
         calls.append(n)
         if on_image:
             on_image(n, np.zeros((12, 16, 3), np.uint8))
             flags.append(player.images_only)
+            sliders.append((win.Slider1.value(), n))
             infos.append((win.lblInfo.text(), f"Frame {win.shown(n)}"))
             win.action_note(f"frame {win.shown(n)}: border 0 (looking for about 72)")
             infos.append((win._action["text"].split("...  ", 1)[1], "border 0 (looking for about 72)"))
@@ -6882,6 +6943,8 @@ def test_search_pictures(tmp, videos):
     win.mnuEnd_Click()
     check(flags and all(flags) and player.images_only and win._vlc_stale, f"while the search shows its pictures the player draws none of its own; the picture of the result STAYS and VLC (still at its old position) stays blocked: {flags[:3]}")
     check(infos and all(a == b for a, b in infos), f"during the search lblInfo shows the frame number of the picture on screen, the bar no longer has it: {[x for x in infos if x[0] != x[1]][:2]}")
+    check(sliders and all(v == n for v, n in sliders) and len({v for v, _ in sliders}) > 3 and win._search_slider_start is None,
+          f"the slider runs with the pictures of the search (not only at the end): {sliders[:4]}")
     big = player.log.count("image")
     check(big == len(calls) >= 6, f"the search shows the picture of EVERY probe in the preview, down to the step width 1: {big} of {len(calls)} probes")
     check(getattr(player, "preview", None) is not None and player.preview._args[1:3] == (16, 12), "(it is the picture that the search read: 16 x 12 here)")
@@ -6920,6 +6983,20 @@ def test_search_pictures(tmp, videos):
     player.log.clear()
     win.seek_done(result)
     check(fetched == [result] and player.log.count("image") == 1 and win._vlc_stale, f"another frame than the last picture: its picture is read by ffmpeg: {fetched} {player.log}")
+    # --- a search that ends without a result (cancelled): the slider goes back to where it was
+    win._go(win.Slider1.minimum() + 5)
+    before = win.Slider1.value()
+
+    def cancelling_border(path, n, fps, opts, on_image=None):
+        if on_image:
+            on_image(n, np.zeros((12, 16, 3), np.uint8))
+        if n > 40:
+            raise seek.SeekCancelled()
+        return 0
+    win._border_fn = cancelling_border
+    win.mnuEnd_Click()
+    check(win.Slider1.value() == before and win._search_slider_start is None, f"cancelled search: the slider is back at the start: {win.Slider1.value()}")
+    win._border_fn = fake_border
     win.settings.set_option("search_pictures", "off")
     calls.clear()
     player.log.clear()
@@ -7092,6 +7169,44 @@ def test_logo_busy_pictures(tmp, videos):
     print("Logo and busy pictures: OK (frames with many edges, logo on the same backgrounds, option)")
 
 
+def test_clear_cache(tmp, videos):
+    """Options => Technical: beside known_files a half-width field and the button 'Clear cache (NN)' (NN = counted files); the click empties the list at once, independent of OK or Cancel."""
+    import dialogs
+    from profiles import OPTION_GROUPS
+    from PySide6.QtWidgets import QDialog, QFormLayout, QPushButton
+    win = seek_window(tmp, videos, ("sample2.ts",), workdir="cachewin")
+    win.settings.data["known_files"].clear()
+    for i in range(3):
+        win.settings.data["known_files"][f"f{i}.ts-{i}"] = [10, 0, 0.0]
+    seen = {}
+
+    def run(click, ok):
+        QDialog.exec_result = 1 if ok else 0
+        def on_exec(dialog):
+            form = next(f for f in reversed(QFormLayout.instances) if any(l._args and l._args[0] == "known_files" for l, _ in f.rows))
+            holder = dict((l._args[0], e) for l, e in form.rows if l._args)["known_files"]
+            seen["holder"] = holder
+            if click:
+                button = next(b for b in reversed(QPushButton.instances) if b._args and str(b._args[0]).startswith("Clear cache"))
+                seen["caption"] = button._args[0]
+                button.clicked.emit(False)
+                seen["after"] = (button.called("setEnabled")[-1], button.called("setText")[-1])
+        QDialog.on_exec = on_exec
+        win.edit_pairs("Options", {"known_files": "200", "crop": "0"}, OPTION_GROUPS)
+        QDialog.on_exec = None
+    run(False, True)
+    check(len(win.settings.data["known_files"]) == 3, "OK without a click: nothing is cleared")
+    run(True, False)
+    check(seen["caption"] == "Clear cache (3)" and seen["after"] == ((False,), ("Clear cache (0)",)) and win.settings.known_count() == 0, f"click, then Cancel: cleared all the same: {seen}")
+    for i in range(2):
+        win.settings.data["known_files"][f"g{i}.ts-{i}"] = [10, 0, 0.0]
+    run(True, True)
+    check(win.settings.known_count() == 0 and win.settings.data["known_files"] == {}, "click, then OK: all entries are gone")
+    on_disk = json.load(open(win.settings.path, encoding="utf-8"))
+    check(on_disk["known_files"] == {}, "and the file mediamaker.json too")
+    print("Clear cache: OK")
+
+
 def test_advanced_options(tmp, videos):
     """Options dialog, page Logo: under overlay_opacity the check box 'Show advanced options' (off every time); the two values of the logo detection appear when it is
     ticked, and only then can they be changed."""
@@ -7163,15 +7278,12 @@ def test_advanced_options(tmp, videos):
 
 
 def test_cancel_stays_usable(tmp, videos):
-    """The button Cancel and Ctrl+C must work in every state of the window: while a job runs (the cover over the window) and while a file is saved (the segments are protected)."""
+    """The button Cancel and Esc must work in every state of the window: while a job runs (the cover over the window) and while a file is saved (the segments are protected)."""
     from PySide6 import QtGui
     from mediaprobe import first_frame_number
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="cancelok", first_fn=first_frame_number)
     button, bar = win.cmdCancelButton, win.picProgress
-    entries = [a for a in vars(win).values() if isinstance(a, QtGui.QAction)]
-    sequences = [a.called("setShortcut")[-1][0]._args for a in entries if a.called("setShortcut") and a.called("setShortcut")[-1][0]._args]
-    check(button.called("setShortcut")[-1][0]._args == ("Ctrl+C",) and ("Ctrl+C",) not in sequences,
-          "Ctrl+C is the shortcut of the button, and of no menu entry (a second one would make it ambiguous: neither would work)")
+    check(not button.called("setShortcut") and win.mnuCancel.shortcut().toString() == "Esc", "Esc is the key of the entry Cancel job, which block_ui leaves alone")
     for level in ("all", "edit"):
         stopped = []
         calls_before = len(button.called("setEnabled"))
@@ -7200,12 +7312,12 @@ def test_cancel_stays_usable(tmp, videos):
     win.messages.clear()
     win.mnuEnd_Click()
     check(len(seen) == 2 and win.messages == [] and win._action is None, f"the search ends after the click: {len(seen)} probes")
-    print("Cancel stays usable: OK (button and Ctrl+C with the cover and while saving)")
+    print("Cancel stays usable: OK (button and Esc with the cover and while saving)")
 
 
 def test_actions_in_bar(tmp, videos):
     """Every job (searches, auto crop, dedup, the clip around a cut, the debug package) shows its progress in the bar at the bottom instead of the blue wait window: '<name>...  <what
-    it does>', the percentage from the job; the button Cancel (Ctrl+C) cancels it; the window cannot be used meanwhile; only one action at a time."""
+    it does>', the percentage from the job; the button Cancel (Esc) cancels it; the window cannot be used meanwhile; only one action at a time."""
     import numpy as np
     import seek
     from PySide6 import QtGui
@@ -7216,7 +7328,7 @@ def test_actions_in_bar(tmp, videos):
     win.settings.set_option("cut_window", "0")
     win.settings.set_option("step_end", "4")
     seg.end = 20
-    actions = [a for a in vars(win).values() if isinstance(a, QtGui.QAction)]
+    actions = [a for a in vars(win).values() if isinstance(a, QtGui.QAction) and a is not win.mnuCancel]
     seen = {}
 
     def fake_border(path, n, fps_, opts, on_image=None):
@@ -7240,7 +7352,7 @@ def test_actions_in_bar(tmp, videos):
     check(middle and middle == sorted(middle) and 1 <= middle[0] and middle[-1] <= 97 and len(set(middle)) > 2, f"the percentage grows with the search and stays below 100: {middle[:3]} ... {middle[-2:]}")
     check(seen["action"] and seen["action"]["block"] and seen["cover"] is not None and seen["actions_off"] and seen["button"] == (True,),
           "during the job: the window is blocked (a transparent cover, the menu entries disabled), the button Cancel is enabled")
-    check(seen["second"] == ["Another action is still running. Wait until it has ended, or cancel it with the red button (Ctrl+C)."] and len(win.dialogs) == 1, f"a second job is refused: {seen['second']}")
+    check(seen["second"] == ["Another action is still running. Wait until it has ended, or cancel it with the red button (Esc)."] and len(win.dialogs) == 1, f"a second job is refused: {seen['second']}")
     check(win._action is None and win._cover is None and win.cmdCancelButton.called("setEnabled")[-1] == (False,)
           and all(a.called("setEnabled")[-1] == (True,) for a in actions if a is not win.mnuCancel and a is not win.mnuUpdate and a.called("setEnabled")), "afterwards: nothing runs, no cover, the entries are enabled again")
     check(win.mnuCancel.called("setEnabled")[-1] == (False,), "(the hidden menu entry mnuCancel keeps its state: it was disabled before)")
@@ -7273,8 +7385,8 @@ def test_actions_in_bar(tmp, videos):
     before = {id(w): len(w.called("setEnabled")) for w in edit}
     win.begin_action("Saving", lambda: stopped.append(1), block="edit", text="Preparing job...")
     check(win._cover is None and win.bars[-1][1].startswith("Preparing job...") and win.cmdCancelButton.called("setEnabled")[-1] == (True,), "the save has no cover over the window")
-    check(all(w.called("setEnabled")[-1] == (False,) for w in edit) and len(edit) == len(list(win.cmdCommand)) + 4,
-          f"switched off: all {len(list(win.cmdCommand))} middle buttons (remove, move, clear the list, duplicate, ...), set marker A and B, reset the markers, the timeline")
+    check(all(w.called("setEnabled")[-1] == (False,) for w in edit) and len(edit) == len(list(win.cmdCommand)) + 1 + len(win.new_buttons) + 4,
+          f"switched off: all middle buttons of both columns (remove, move, clear the list, duplicate, logo, the analysis ...), set marker A and B, reset the markers, the timeline")
     check(all(win.cmdPos[i].called("setEnabled") == [] or win.cmdPos[i].called("setEnabled")[-1] == (True,) for i in (0, 1, 2, 3, 4, 5, 6, 9, 10))
           and win.Slider1.called("setEnabled") in ([], [(True,)]), "still usable: the slider and the buttons that move through the film and go to the markers")
     allowed = win.ALLOWED_WHILE_SAVING
@@ -7287,7 +7399,7 @@ def test_actions_in_bar(tmp, videos):
     dropped = []
     win.OpenVideo = lambda f: dropped.append(f)
     win.lvwSegments_OLEDragDrop(["/x/y.ts"])
-    check(win.messages == ["Another action is still running. Wait until it has ended, or cancel it with the red button (Ctrl+C)."] * 1 + ["The list cannot be changed while a file is being saved or a job is running."] and dropped == [],
+    check(win.messages == ["Another action is still running. Wait until it has ended, or cancel it with the red button (Esc)."] * 1 + ["The list cannot be changed while a file is being saved or a job is running."] and dropped == [],
           f"a job while the save runs: refused; files dropped on the list: refused: {win.messages}")
     win.cmdCancelButton.click()
     check(stopped == [1], "the button cancels the save")
@@ -7871,8 +7983,8 @@ def test_help_menu(tmp, videos):
     win = make_window(work, thumb_fn=quick_thumbs, fresh=True)
     win.showEvent(None)
     bar_menus = [c[0] for c in win.menuBar().called("addMenu")]
-    expected_bar = ["&File", "&Edit", "&Config"] + (["&Deploy"] if mediamaker.is_dev() else []) + ["&Help"]
-    check(bar_menus[-len(expected_bar):] == expected_bar and bar_menus[-1] == "&Help", f"the menus: File, Edit, Config, (Deploy only in the development version), Help: {bar_menus}")
+    expected_bar = ["&File", "&Segment", "&Tools", "&Config", "&Help"]
+    check(bar_menus[-len(expected_bar):] == expected_bar and bar_menus[-1] == "&Help", f"the menus: File, Segment, Tools, Config, Help (no Edit, no Deploy): {bar_menus}")
     # the entries of the menus (order and separators; the QActions of the form are moved, so shortcuts and handlers stay)
     def entries(menu):
         names = {id(getattr(win, a)): a for a in dir(win) if a.startswith("mnu") and not a.startswith(("mnuFile", "mnuEdit", "mnuConfig", "mnuDeploy", "mnuHelp"))
@@ -7881,15 +7993,20 @@ def test_help_menu(tmp, videos):
         for name, args in menu.calls:
             if name == "addSeparator":
                 out.append("-")
+            elif name == "addMenu" and isinstance(args[0], str):
+                out.append(">" + args[0].lstrip("&"))
             elif name in ("addAction", "addMenu") and not isinstance(args[0], str):
                 out.append(names.get(id(args[0]), "?") if name == "addAction" else "mnuLoadProfile")
         return out
-    check(entries(win.mnuFile) == ["mnuOpen", "mnuClose", "mnuDelete", "-", "mnuInfo", "mnuChapters", "-", "mnuSaveMP4", "mnuSaveAVI", "mnuCancel", "-", "mnuBatch", "mnuImport", "-",
-                                    "mnuBackupSession", "mnuRestoreSession", "mnuDeleteSession", "-", "mnuExit"], f"menu File: {entries(win.mnuFile)}")
-    check(entries(win.mnuEdit) == ["mnuReuse", "mnuAutoCrop", "-", "mnuMediaInfo", "mnuCutPoints", "mnuDeDup", "-", "mnuNext", "mnuEnd"], f"menu Edit (only what works on the selected segment): {entries(win.mnuEdit)}")
-    check(entries(win.mnuConfig) == ["mnuProfile", "mnuLoadProfile", "mnuSaveProfile", "-", "mnuCopyMode", "mnuCalcVideo", "mnuCalcAudio", "-", "mnuOptions"], f"menu Config: {entries(win.mnuConfig)}")
-    check(not hasattr(win.mnuDeploy, "calls") or "mnuSetup" not in str(entries(win.mnuDeploy)), "Deploy: no Edit setup values, no Create default ini")
-    check([a.text_ for a in win.mnuHelp.actions_][:2] == ["&Readme", "&About MediaMaker"] and "&Website" in [a.text_ for a in win.mnuHelp.actions_] and win.mnuReadme.called("setShortcut")[-1][0]._args == ("F1",), "Readme (F1) and About")
+    check(entries(win.mnuFile) == ["mnuOpen", "mnuClose", "-", "mnuSaveMP4", "mnuCancel", "mnuBatch", "mnuImport", "-", "mnuInfo", "mnuChapters", "-", ">Sessions", "-", "mnuDelete", "-", "mnuExit"],
+          f"menu File: {entries(win.mnuFile)}")
+    check(entries(win.mnuSessions) == ["mnuBackupSession", "mnuRestoreSession", "mnuDeleteSession"], f"submenu Sessions: {entries(win.mnuSessions)}")
+    check(entries(win.mnuSegment) == ["mnuRemoveSeg", "mnuMoveUp", "mnuMoveDown", "mnuDuplicate", "-", "mnuCrop", "mnuAutoCrop", "-", "mnuDeLogo", "mnuRemoveLogo", "mnuRefLogo", "-", "mnuMediaInfo"],
+          f"menu Segment (what works on the selected segment: the same as the buttons, and Media info): {entries(win.mnuSegment)}")
+    check(entries(win.mnuTools) == ["mnuEnd", "mnuNext", "mnuDeDup", "mnuCutPoints"], f"menu Tools: {entries(win.mnuTools)}")
+    check(entries(win.mnuConfig) == ["mnuProfile", "mnuLoadProfile", "mnuSaveProfile", "-", "mnuCopyMode", "mnuCalcVideo", "mnuReuse", "-", "mnuOptions"], f"menu Config: {entries(win.mnuConfig)}")
+    helps = [a.text_ for a in win.mnuHelp.actions_]
+    check(helps[:2] == ["&Readme", "&Website"] and helps[-2:] == ["&About MediaMaker", "Create &debug package"] and win.mnuReadme.shortcut().toString() == "F1", f"Help: Readme (F1), Website, (Update), About, Create debug package: {helps}")
     # --- Readme: README.md of the program as formatted text
     W.QDialog.exec_result, W.QDialog.on_exec = 1, None
     before = len(W.QTextBrowser.instances)
@@ -8408,31 +8525,31 @@ def source_of(name: str) -> str:
 
 
 def test_cancel_button(tmp, videos):
-    """The button cmdCancelButton (a small red cross, 'Cancel current action') at the right end of the progress bar replaces the menu entry 'Cancel save' and takes over its shortcut."""
+    """The button cmdCancelButton (a small red cross, 'Cancel current action') at the right end of the progress bar replaces the menu entry 'Cancel save'; the key Esc belongs to the entry 'Cancel job' (File), which is only enabled while an action runs."""
     from PIL import Image
     from mediaprobe import first_frame_number
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="cancelbtn", first_fn=first_frame_number)
     bar, button = win.picProgress, win.cmdCancelButton
     g, b = bar.called("setGeometry")[-1], button.called("setGeometry")[-1]
     check(g == (0, 416, 1089 - 17, 17) and b == (1089 - 17, 416, 17, 17), f"the bar is narrower by its own height, the button (17 x 17) sits in the room at its right end: {g} {b}")
-    check(button.called("setToolTip")[-1] == ("Cancel current action",) and button.called("setAutoDefault")[-1] == (False,), "tooltip 'Cancel current action'")
+    check(button.called("setToolTip")[-1] == ("Cancel current action (Esc)",) and button.called("setAutoDefault")[-1] == (False,), "tooltip 'Cancel current action'")
     check(button.called("show") != [] and button.isVisible() and button.parent_ is bar.parent_, "the button is SHOWN (it is made after the window is visible: a child that is added later is invisible until show()), next to the bar")
     icon = button.called("setIcon")[-1][0]
     path = icon._args[0]
     check(path.endswith(os.path.join("icons", "cancel.png")) and os.path.exists(path) and Image.open(path).size == (16, 16) and button.called("setIconSize")[-1][0].width() == 14, f"the icon: {path}")
     ico = Image.open(os.path.join(os.path.dirname(path), "cancel.ico"))
     check((16, 16) in ico.info.get("sizes", {(16, 16)}) and os.path.getsize(os.path.join(os.path.dirname(path), "cancel.bmp")) > 0, "the icon is also there as .ico and .bmp for the VB6 form (VB6 cannot read .png)")
-    check(button.called("setShortcut")[-1][0]._args == ("Ctrl+C",), "Ctrl+C belongs to the button")
-    check(win.mnuCancel.called("setVisible")[-1] == (False,) and win.mnuCancel.called("setEnabled")[-1] == (False,) and win.mnuCancel.called("setShortcut")[-1][0]._args == (),
-          "the menu entry is out of the way: hidden, disabled, without its shortcut")
+    check(not button.called("setShortcut") and win.mnuCancel.shortcut().toString() == "Esc" and win.mnuCancel.text() == "&Cancel job\tEsc",
+          "Esc belongs to the menu entry Cancel job (not to the button: a menu entry can be disabled together with it, and Esc does nothing then)")
+    check(win.mnuCancel.called("setVisible")[-1] == (True,) and win.mnuCancel.called("setEnabled")[-1] == (False,), "the entry is visible, and disabled while nothing runs")
     check(button.called("setEnabled")[-1] == (False,), "nothing is running: the button cannot be pressed")
     win.setup_cancel_button()                                              # (a second call does not make a second button or narrow the bar again)
     check(win.cmdCancelButton is button and bar.called("setGeometry")[-1] == g, "idempotent")
     # --- what it does: it cancels the running action (whatever it is); the old name of the handler still works
     stopped = []
-    check(win.begin_action("Test", lambda: stopped.append(1)) and button.called("setEnabled")[-1] == (True,), "enabled while an action runs")
+    check(win.begin_action("Test", lambda: stopped.append(1)) and button.called("setEnabled")[-1] == (True,) and win.mnuCancel.called("setEnabled")[-1] == (True,), "button and entry are enabled while an action runs")
     win.cmdCancelButton.click()
-    check(stopped == [1] and button.called("setEnabled")[-1] == (False,), "the button cancels and is disabled")
+    check(stopped == [1] and button.called("setEnabled")[-1] == (False,) and win.mnuCancel.called("setEnabled")[-1] == (False,), "the button cancels, button and entry are disabled")
     win.end_action()
     win.begin_action("Test", lambda: stopped.append(1))
     win.mnuCancel_Click()
@@ -8451,27 +8568,27 @@ def test_cancel_button(tmp, videos):
 
 
 def test_public_version(tmp, videos):
-    """Development version ("-dev") and public version: place of the INI file, the menu Deploy, the key and the warning of the debug package."""
+    """Development version ("-dev") and public version: place of the INI file, the key and the warning of the debug package (no menu Deploy any more)."""
     import mediamaker
     import version
     check(version.is_dev("1.0-dev") and not version.is_dev("1.0") and version.is_dev() == mediamaker.VERSION.endswith("-dev"), "'-dev' marks the development version")
-    saved_env = {k: os.environ.pop(k, None) for k in ("MEDIAMAKER_INI", "XDG_CONFIG_HOME")}
+    saved_env = {k: os.environ.pop(k, None) for k in ("MEDIAMAKER_SETTINGS", "XDG_CONFIG_HOME")}
     saved_version = version.VERSION
     try:
         cfg = os.path.join(tmp, "xdg")
         os.environ["XDG_CONFIG_HOME"] = cfg
         version.VERSION = "1.0-dev"
-        check(version.ini_path() == os.path.join(version.HERE, "MediaMaker.ini") and not os.path.exists(cfg), "development version: MediaMaker.ini next to the program, no folder made")
+        check(version.settings_path() == os.path.join(version.HERE, "mediamaker.json") and not os.path.exists(cfg), "development version: mediamaker.json next to the program, no folder made")
         check(version.files_dir(frozen=True) == os.path.join(cfg, "MediaMaker") and version.files_dir(writable=False) == os.path.join(cfg, "MediaMaker"),
               "development version as an AppImage (frozen) or in a folder that cannot be written to: the configuration folder")
         check(version.files_dir(frozen=False, writable=True) == version.HERE, "development version from the source: next to the program")
         version.VERSION = "1.0"
-        check(version.ini_path() == os.path.join(cfg, "MediaMaker", "MediaMaker.ini") and os.path.isdir(os.path.join(cfg, "MediaMaker")), "public version: ~/.config/MediaMaker/MediaMaker.ini (made)")
+        check(version.settings_path() == os.path.join(cfg, "MediaMaker", "mediamaker.json") and os.path.isdir(os.path.join(cfg, "MediaMaker")), "public version: ~/.config/MediaMaker/mediamaker.json (made)")
         check(version.debug_log_path() == os.path.join(cfg, "MediaMaker", "mediamaker_debug.log"), "the debug log is in the same folder")
-        check(mediamaker.find_ini() == version.ini_path(), "the program asks for the same place")
-        os.environ["MEDIAMAKER_INI"] = "/somewhere/else.ini"
-        check(version.ini_path() == "/somewhere/else.ini", "MEDIAMAKER_INI wins in both versions")
-        del os.environ["MEDIAMAKER_INI"]
+        check(mediamaker.find_settings() == version.settings_path(), "the program asks for the same place")
+        os.environ["MEDIAMAKER_SETTINGS"] = "/somewhere/else.json"
+        check(version.settings_path() == "/somewhere/else.json", "MEDIAMAKER_SETTINGS wins in both versions")
+        del os.environ["MEDIAMAKER_SETTINGS"]
         del os.environ["XDG_CONFIG_HOME"]
     finally:
         version.VERSION = saved_version
@@ -8487,16 +8604,15 @@ def test_public_version(tmp, videos):
         win = seek_window(tmp, videos, ("sample2.ts",), workdir="public_dev")
     finally:
         mediamaker.is_dev = saved_is_dev
-    key = win.actDebugKey
-    check(key.called("setShortcut")[-1][0].toString() == "Ctrl+Shift+F1" and any(a[0] is key for a in win.called("addAction")), "the key Ctrl+Shift+F1 is an action of the window")
-    check(win.mnuDeploy is not None and [a[0] for a in win.mnuDeploy.called("addAction")] == [win.mnuDebug], "development version: the menu Deploy has the one entry Create debug package")
+    check(win.mnuDebug.shortcut().toString() == "Ctrl+Shift+F1" and win.mnuDebug in win.mnuHelp.actions_, "Create debug package (Ctrl+Shift+F1) is the last entry of the menu Help")
+    check(win.mnuDeploy is None, "development version: there is no menu Deploy any more")
     mediamaker.is_dev = lambda *a: False
     try:
         pub = seek_window(tmp, videos, ("sample2.ts",), workdir="public_pub")
     finally:
         mediamaker.is_dev = saved_is_dev
     check(pub.mnuDeploy is None, "public version: there is no menu Deploy")
-    check(pub.actDebugKey.called("setShortcut")[-1][0].toString() == "Ctrl+Shift+F1", "public version: the key is there")
+    check(pub.mnuDebug.shortcut().toString() == "Ctrl+Shift+F1", "public version: the key is there")
     # --- the warning comes first; "No" makes nothing
     asked = []
     pub.ask = lambda text: (asked.append(text), False)[1]
@@ -8508,12 +8624,11 @@ def test_public_version(tmp, videos):
 
 
 def test_first_profile(tmp, videos):
-    """A new INI file has the example profiles but no active profile: the user chooses one (at the start, and when a video is opened)."""
+    """A new settings file has the example profiles but no active profile: the user chooses one (at the start, and when a video is opened)."""
     from cutlist import parse_kv
     from profiles import DEFAULT_PROFILES
-    example = open(os.path.join(ROOT, "MediaMaker.example.ini"), encoding="utf-8").read().replace("\r\n", "\n").split("[profiles]\n", 1)[1].split("\n[", 1)[0]
-    listed = dict(l.split("=", 1) for l in example.split("\n") if "=" in l and not l.startswith(";"))
-    check(DEFAULT_PROFILES == listed and len(listed) == 13, f"DEFAULT_PROFILES are the profiles of MediaMaker.example.ini: {len(DEFAULT_PROFILES)} / {len(listed)}")
+    listed = {name: " ".join(f'{k}="{v}"' for k, v in profile.items()) for name, profile in json.load(open(os.path.join(ROOT, "mediamaker.example.json"), encoding="utf-8"))["profiles"].items()}
+    check(DEFAULT_PROFILES == listed and len(listed) == 13, f"DEFAULT_PROFILES are the profiles of mediamaker.example.json: {len(DEFAULT_PROFILES)} / {len(listed)}")
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="firstprofile")
     win.settings.seed_default_profiles()
     win.settings.set_profile({})
@@ -8538,7 +8653,7 @@ def test_first_profile(tmp, videos):
     check(win.OpenVideo(os.path.join(videos, "sample3.ts")) and win.has_profile() and len(win.segments) == count + 1, "the question comes at the opening and the video is opened afterwards")
     # --- a new INI file: the example profiles, no active profile
     from settings import Settings
-    fresh = Settings(os.path.join(tmp, "firstprofile_new", "MediaMaker.ini"))
+    fresh = Settings(os.path.join(tmp, "firstprofile_new", "mediamaker.json"))
     fresh.seed_default_profiles()
     fresh.save()
     again = Settings(fresh.path)
@@ -8546,11 +8661,11 @@ def test_first_profile(tmp, videos):
     # --- no profile at all in the INI file
     win.settings.set_profile({})
     for name in list(win.settings.profiles):
-        win.settings.delete("profiles", name)
+        win.settings.delete_profile(name)
     check(not win.settings.profiles and not win.has_profile(), "the INI file has no profile at all")
     check(win.ask_first_profile() and win.has_profile() and win.profile["scale"] == "720:404" and len(win.settings.profiles) == 13, "no profiles at all: the 13 examples are put in and the choice starts at SD (the default)")
     win.settings.set_profile({})
-    win.settings.delete("settings", "profile")                           # (no key profile= at all)
+    win.settings.set_profile({})                                          # (no profile in use)
     check(not win.has_profile() and win.ask_first_profile() and win.has_profile(), "no key profile= at all: the same")
 
 
@@ -8779,6 +8894,150 @@ def test_instance_lock(tmp, videos):
     check(InstanceLock(os.path.join(tmp, "no_such_folder", "x.lock")).acquire() is True, "a lock file that cannot be created does not block the program")
 
 
+def test_preview_aspect(tmp, videos):
+    """The preview shows a film in its display format: 2.35:1 with black bands above and below, 4:3 with bands left and right (not stretched to 16:9)."""
+    import types
+    win = make_window(os.path.join(tmp, "preview_aspect"))
+    seg = types.SimpleNamespace(path="/x/film.ts")
+    for ratio, expected in ((720 / 304, "45:19"), (4 / 3, "4:3"), (16 / 9, "16:9"), (128 / 57, "128:57"), (None, "16:9")):
+        win._aspects.clear()
+        win._aspect_fn = lambda path, r=ratio: r
+        check(win.preview_aspect(seg) == expected, f"preview format {ratio}: {win.preview_aspect(seg)} (expected {expected})")
+    # the red bands and the DeLogo rectangle are measured against the picture, not against the whole area
+    win.player.aspect = "45:19"
+    x, y, w, h = win.delogo_area()
+    v = win.VLC.geometry()
+    check(w == v.width() and h < v.height() and y > v.y() and abs(w / h - 45 / 19) < 0.03, f"picture area of a 2.37:1 film: {(x, y, w, h)} in {v.width()}x{v.height()}")
+    print("Preview format: OK")
+
+
+def test_shutdown_stuck_vlc():
+    """VLC that hangs in stop() (file on a network drive that does not answer): the shutdown gives up after a while and says so, instead of freezing the program."""
+    import threading
+    import time as _time
+    import player as playermod
+
+    class Timer:
+        def stop(self): pass
+
+    class Events:
+        def event_detach(self, t): pass
+
+    release_gate = threading.Event()
+
+    class StuckMp:
+        def event_manager(self): return Events()
+        def stop(self): release_gate.wait(10)
+        def release(self): pass
+
+    class Instance:
+        def release(self): pass
+
+    def build(mp):
+        p = playermod.VlcPlayer.__new__(playermod.VlcPlayer)
+        p._closed = False
+        p.stuck = False
+        p._event_timer = Timer()
+        p._watch_token = 0
+        p._pending_show = None
+        p._throttle = type("T", (), {"timer": Timer()})()
+        p._event_types = []
+        p._callbacks = []
+        p.mp = mp
+        p.instance = Instance()
+        p.SHUTDOWN_WAIT = 0.4
+        return p
+    began = _time.monotonic()
+    p = build(StuckMp())
+    p.shutdown()
+    check(p.stuck and _time.monotonic() - began < 3, "stuck VLC: the shutdown ends after the waiting time, stuck is set")
+    release_gate.set()
+
+    class GoodMp(StuckMp):
+        def stop(self): pass
+    p2 = build(GoodMp())
+    p2.shutdown()
+    check(not p2.stuck, "VLC that stops at once: not stuck")
+    print("Shutdown with stuck VLC: OK")
+
+
+def test_open_dialog_folder(tmp, videos):
+    """File > Open starts in the folder of the last file; a folder that does not exist or does not answer (SMB via kio-fuse that is gone) is not given to the dialog."""
+    import time as _time
+    import mediamaker
+    check(mediamaker.responsive_dir(tmp) and not mediamaker.responsive_dir(os.path.join(tmp, "gone")), "responsive_dir: a folder yes, a missing one no")
+    real_isdir = os.path.isdir
+    os.path.isdir = lambda p: (_time.sleep(3) or True) if "hangs" in str(p) else real_isdir(p)
+    try:
+        began = _time.monotonic()
+        check(not mediamaker.responsive_dir("/hangs/here", timeout=0.3) and _time.monotonic() - began < 2, "a folder that does not answer is given up after the timeout")
+    finally:
+        os.path.isdir = real_isdir
+    win = make_window(os.path.join(tmp, "open_dialog"))
+    asked = []
+    original = mediamaker.QtWidgets.QFileDialog.getOpenFileName
+    mediamaker.QtWidgets.QFileDialog.getOpenFileName = staticmethod(lambda parent, title, start, filters, chosen: (asked.append(start), ("", ""))[1])
+    try:
+        win.settings.last = os.path.join(videos, "x.ts")
+        win.choose_file()
+        win.settings.last = "/run/user/1000/kio-fuse-gone/smb/nas/x.ts"
+        win.choose_file()
+        win.settings.last = ""
+        win.choose_file()
+    finally:
+        mediamaker.QtWidgets.QFileDialog.getOpenFileName = original
+    check(asked == [videos, os.path.expanduser("~"), os.path.expanduser("~")], f"start folder of the Open dialog: {asked}")
+    print("Open dialog folder: OK")
+
+
+def test_adopt_old_files(tmp, videos):
+    """Up to 1.1: MediaMaker.ini and MediaMaker.json. From 1.2: mediamaker.json (settings) and segments.json (segment list); the old files are taken over at the start."""
+    import legacy_ini
+    from project import load_segments, save_segments
+    job = parse_batch_header(open(os.path.join(HERE, "sample_Elysium.bat"), encoding="latin-1").read())
+    adopt = lambda folder: legacy_ini.adopt_old_files(folder, "mediamaker.json", "segments.json", "MediaMaker.ini", "MediaMaker.json", "MediaMaker.csv")
+    # --- the INI file and the list of the old names
+    work = os.path.join(tmp, "adopt1")
+    os.makedirs(work)
+    with open(os.path.join(work, "MediaMaker.ini"), "w", encoding="utf-8") as f:
+        f.write('[settings]\noptions=crop="72"\nlast=/x/y.ts\n[profiles]\nHD=scale="1280:720"\n')
+    save_segments(os.path.join(work, "MediaMaker.json"), job.segments)
+    done = adopt(work)
+    names = set(os.listdir(work))
+    check(len(done) == 2 and "mediamaker.json" in names and "segments.json" in names and "MediaMaker.ini" not in names and "MediaMaker.json" not in names, f"INI -> mediamaker.json (deleted), list renamed: {done} {sorted(names)}")
+    st = Settings(os.path.join(work, "mediamaker.json"))
+    check(st.options == {"crop": "72"} and st.last == "/x/y.ts" and list(st.profiles) == ["HD"] and len(load_segments(os.path.join(work, "segments.json"))) == 4, "the content is there")
+    check(adopt(work) == [], "a second time: nothing")
+    # --- a file system that does not tell upper from lower case: the list is in mediamaker.json (it is MediaMaker.json)
+    work = os.path.join(tmp, "adopt2")
+    os.makedirs(work)
+    save_segments(os.path.join(work, "mediamaker.json"), job.segments)
+    with open(os.path.join(work, "MediaMaker.ini"), "w", encoding="utf-8") as f:
+        f.write('[settings]\nlast=/z.ts\n')
+    adopt(work)
+    check(len(load_segments(os.path.join(work, "segments.json"))) == 4 and Settings(os.path.join(work, "mediamaker.json")).last == "/z.ts", "a list under the name of the settings file is moved first, then the INI file is taken over")
+    # --- the new files are never touched; an old list does not overwrite a new one
+    work = os.path.join(tmp, "adopt3")
+    os.makedirs(work)
+    put_ini(os.path.join(work, "mediamaker.json"), '[settings]\nlast=/new.ts\n')
+    save_segments(os.path.join(work, "segments.json"), job.segments[:2])
+    with open(os.path.join(work, "MediaMaker.ini"), "w", encoding="utf-8") as f:
+        f.write('[settings]\nlast=/old.ts\n')
+    save_segments(os.path.join(work, "MediaMaker.json"), job.segments)
+    check(adopt(work) == [] and Settings(os.path.join(work, "mediamaker.json")).last == "/new.ts" and len(load_segments(os.path.join(work, "segments.json"))) == 2, "new files exist: the old ones are left alone")
+    # --- only a list of the VB6 version (MediaMaker.csv)
+    work = os.path.join(tmp, "adopt4")
+    os.makedirs(work)
+    with open(os.path.join(work, "MediaMaker.csv"), "w", encoding="cp1252", newline="") as f:
+        f.write('"01","R:\\Film.ts","Film.ts","0","1000","00:00:40","1000","25.000","720","576","3009","192","a","0","0","0","0","48000",""\r\n')
+    check(adopt(work) == ["MediaMaker.csv -> segments.json"] and len(load_segments(os.path.join(work, "segments.json"))) == 1, "the list of the VB6 version")
+    # --- nothing there: nothing is made
+    work = os.path.join(tmp, "adopt5")
+    os.makedirs(work)
+    check(adopt(work) == [] and os.listdir(work) == [], "an empty folder stays empty")
+    print("Old files: OK (INI file, list, case-insensitive file system, existing new files, CSV)")
+
+
 def test_restore_library_path(tmp, videos):
     """AppImage: the programs we start get the original library path, not the one of the bundle."""
     import mediamaker
@@ -8954,24 +9213,24 @@ def test_known_files(tmp, videos):
     from settings import Settings
     work = os.path.join(tmp, "known")
     os.makedirs(work, exist_ok=True)
-    ini = os.path.join(work, "MediaMaker.ini")
-    open(ini, "w", encoding="utf-8", newline="").write("; my comment\r\n[settings]\r\nlast=x\r\n")
+    ini = os.path.join(work, "mediamaker.json")
+    put_ini(ini, "[settings]\r\nlast=x\r\n")
     st = Settings(ini)
     f1, f2 = os.path.join(videos, "sample2.ts"), os.path.join(videos, "sample3.ts")
     check(st.known_file(f1) is None and st.known_file("/nowhere/x.ts") is None, "nothing known at first, a file that does not exist is not known")
     check(st.remember_file(f1, 123, 2, 1.5, 200) and st.known_file(f1) == (123, 2, 1.5), f"remembered: {st.known_file(f1)}")
-    text = open(ini, encoding="utf-8", newline="").read()
-    check(text.startswith("; my comment\r\n[settings]\r\nlast=x\r\n") and f"[known_files]\r\nsample2.ts-{os.path.getsize(f1)}=123,2,1.5" in text, f"comments stay, CRLF stays, one line: {text!r}")
+    data = json.load(open(ini, encoding="utf-8"))
+    check(data["known_files"] == {f"sample2.ts-{os.path.getsize(f1)}": [123, 2, 1.5]} and data["last"] == "x", f"one entry in the file, the other values stay: {data['known_files']}")
     check(Settings(ini).known_file(f1) == (123, 2, 1.5), "it is in the file")
-    check("%3D" in Settings.known_key("/a/b=c;[d].ts", 5) and Settings.known_key("C:\\x\\film.ts", 7) == "film.ts-7", "special characters in the name are escaped, folders removed (also Windows)")
+    check(Settings.known_key("/a/b=c;[d].ts", 5) == "b=c;[d].ts-5" and Settings.known_key("C:\\x\\film.ts", 7) == "film.ts-7", "special characters stay as they are, folders removed (also Windows)")
     st.remember_file(f1, 124, 0, 2.0, 200)
-    check(st.known_file(f1) == (124, 0, 2.0) and len(st.items("known_files")) == 1, "counted again: the entry is replaced, not doubled")
+    check(st.known_file(f1) == (124, 0, 2.0) and len(st.data["known_files"]) == 1, "counted again: the entry is replaced, not doubled")
     st.remember_file(f2, 50, 0, 0.0, 1)
-    check(st.known_file(f1) is None and st.known_file(f2) == (50, 0, 0.0) and len(st.items("known_files")) == 1, "limit 1: the oldest entry is dropped")
+    check(st.known_file(f1) is None and st.known_file(f2) == (50, 0, 0.0) and len(st.data["known_files"]) == 1, "limit 1: the oldest entry is dropped")
     check(not st.remember_file(f1, 1, 0, 0.0, 0) and st.known_file(f1) is None, "limit 0: nothing is written")
-    st.set("known_files", f"sample2.ts-{os.path.getsize(f1)}", "garbage")
+    st.data["known_files"][f"sample2.ts-{os.path.getsize(f1)}"] = "garbage"
     check(st.known_file(f1) is None, "a damaged entry counts as unknown")
-    st.delete("known_files", f"sample2.ts-{os.path.getsize(f1)}")
+    del st.data["known_files"][f"sample2.ts-{os.path.getsize(f1)}"]
     # --- the window: the first opening counts, the second takes the result
     calls = []
 
@@ -9026,17 +9285,18 @@ def test_ui_scale(tmp, videos):
           f"widths: a usual width within 1 %, otherwise exact: {[uiscale.target_width(p) for p in (100, 125, 117, 150)]}")
     s = uiscale.Scaler(125)
     check(s.extra == 5 and s.width == 1366, f"125 %: 1361 + 5 = 1366: {s.extra} {s.width}")
-    check((s.x(0), s.x(505), s.x(512), s.x(537), s.x(544), s.x(1057), s.x(1089)) == (0, 631, 642, 673, 685, 1326, 1366), f"positions: the surplus pixels are in the two gaps next to the buttons: {[s.x(v) for v in (0, 505, 512, 537, 544, 1057, 1089)]}")
-    check(s.x(537) - s.x(512) == 31 and s.x(1089) - s.x(544) == 681, "the column of buttons and the preview keep their proportions")
+    check((s.x(0), s.x(473), s.x(480), s.x(512), s.x(537), s.x(544), s.x(1057), s.x(1089)) == (0, 591, 602, 642, 673, 685, 1326, 1366),
+          f"positions: the surplus pixels are in the two gaps next to the columns of buttons: {[s.x(v) for v in (0, 473, 480, 512, 537, 544, 1057, 1089)]}")
+    check(s.x(537) - s.x(480) == 71 and s.x(1089) - s.x(544) == 681, "the two columns of buttons and the preview keep their proportions")
     check(uiscale.Scaler(100).x(1089) == 1089 and uiscale.Scaler(100).extra == 0, "100 %: nothing changes")
     win = seek_window(tmp, videos, ("sample2.ts",), workdir="scale", ui_scale=125)
     central = win.centralWidget()
     check(central.called("setFixedSize")[-1] == (1366, 545), f"window size: {central.called('setFixedSize')[-1]}")
-    check(win.lvwSegments.called("setGeometry")[-1] == (0, 0, 631, 361), f"list: {win.lvwSegments.called('setGeometry')[-1]}")
+    check(win.lvwSegments.called("setGeometry")[-1] == (0, 0, 591, 361), f"list: {win.lvwSegments.called('setGeometry')[-1]}")
     check(win.picTimeline.called("setGeometry")[-1] == (0, 450, 1366, 61), f"timeline across the whole width: {win.picTimeline.called('setGeometry')[-1]}")
     check(win.lblText[0].called("setGeometry")[-1] == (120, 20, 101, 21), f"label in the frame: scaled inside: {win.lblText[0].called('setGeometry')[-1]}")
     check(win.mnuCalcAudio.called("setVisible")[-1] == (False,) and win.mnuCalcAudio.called("setShortcut")[-1][0].isEmpty() and ("&Estimate bitrate(s)",) in win.mnuCalcVideo.called("setText"),
-          "the menu entry Estimate audio kb/s (Ctrl+I) is hidden, the other one is called Estimate bitrate(s)")
+          "the menu entry Estimate audio kb/s is hidden, the other one is called Estimate bitrate(s)")
     check(abs(central.called("setFont")[-1][0]._points - 8.25 * 1.25) < 1e-9, f"font {central.called('setFont')[-1][0]._points}")
     check(win.cmdCommand[0].called("setIconSize")[-1][0].width() == 28, "symbols of the buttons: 22 -> 28")
     check(win.VLC.called("setGeometry")[-1] == (685, 0, 641, 361), f"preview area: {win.VLC.called('setGeometry')[-1]}")
@@ -9045,7 +9305,7 @@ def test_ui_scale(tmp, videos):
     check(win.player.attached is win.VLC and win.player.fitted == [win.VLC], f"the player is told that the video area has its new size: {win.player.fitted}")
     # --- 100 %: as in the form
     win2 = seek_window(tmp, videos, ("sample2.ts",), workdir="scale")
-    check(win2.centralWidget().called("setFixedSize")[-1] == (1089, 436) and win2.lvwSegments.called("setGeometry")[-1] == (0, 0, 505, 289), "100: the form is not touched")
+    check(win2.centralWidget().called("setFixedSize")[-1] == (1089, 436) and win2.lvwSegments.called("setGeometry")[-1] == (0, 0, 473, 289), "100: only the new arrangement of the buttons (the list is narrower)")
     print("UI scale: OK (widths, positions, window, font, symbols, video area, 100 %)")
 
 
@@ -9202,7 +9462,7 @@ def main():
     tmp = tempfile.mkdtemp()
     test_settings(tmp)
     test_project(tmp)
-    for sub in ("MediaMaker.ini", "MediaMaker.json"):
+    for sub in ("mediamaker.json", "segments.json"):
         if os.path.exists(os.path.join(tmp, sub)):
             os.remove(os.path.join(tmp, sub))
     test_app(tmp, sys.argv[1])
@@ -9233,6 +9493,7 @@ def main():
     test_paused_preview(tmp, sys.argv[1])
     test_shortcuts(tmp, sys.argv[1])
     test_command_icons(tmp, sys.argv[1])
+    test_button_grid(tmp, sys.argv[1])
     test_multitrack(tmp, sys.argv[1])
     test_multitrack_window(tmp, sys.argv[1])
     test_readspeed(tmp, sys.argv[1])
@@ -9245,6 +9506,7 @@ def main():
     test_search_end_unreadable(tmp, sys.argv[1])
     test_logo_busy_pictures(tmp, sys.argv[1])
     test_advanced_options(tmp, sys.argv[1])
+    test_clear_cache(tmp, sys.argv[1])
     test_cancel_button(tmp, sys.argv[1])
     test_dvd_mode(tmp, sys.argv[1])
     test_help_menu(tmp, sys.argv[1])
@@ -9272,6 +9534,10 @@ def main():
     test_protect_none_refcount(tmp, sys.argv[1])
     test_restore_library_path(tmp, sys.argv[1])
     test_instance_lock(tmp, sys.argv[1])
+    test_adopt_old_files(tmp, sys.argv[1])
+    test_open_dialog_folder(tmp, sys.argv[1])
+    test_shutdown_stuck_vlc()
+    test_preview_aspect(tmp, sys.argv[1])
     test_leave(tmp, sys.argv[1])
     test_showinfo_times(tmp, sys.argv[1])
     test_dialog_scale(tmp, sys.argv[1])

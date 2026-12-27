@@ -5,6 +5,10 @@ __pycache__/
 # personal working files (created by the program or containing paths of your own computer)
 MediaMaker.ini
 MediaMaker.json
+mediamaker.json
+segments.json
+mediamaker.json.bad
+mediamaker.lock
 MediaMaker.sh
 MediaMaker.chapters
 mediamaker_debug.log

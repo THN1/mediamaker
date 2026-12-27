@@ -1,4 +1,4 @@
-# MediaMaker 1.1
+# MediaMaker 1.2
 
 Cuts, unifies and joins videos: films, parts of films, clips and TV recordings, in many formats and sizes. The pieces (segments) can
 come from one or several files; they are brought to one size, frame rate and sound (the *profile*) and written as one file, as MP4, MKV, AVI
@@ -41,7 +41,7 @@ The history and the details of every change are in [CHANGELOG.md](CHANGELOG.md).
     LAST event of a DVD subtitle track in an mp4 file (also without MediaMaker), so mkv is the file type for them.
   - *Progress and checks.* The progress bar follows the frames written (the largest time of all streams jumps when a subtitle stream runs ahead). After a save the frames written are
     compared with the frames expected.
-- *Frame counting.* The exact number of frames of a file is counted in the background after it has been opened (title: "counting frames 37 %"); for a big file on a network drive that can take minutes. The result is remembered in the INI section `[known_files]` (name without folder and size of the file = frames, ...), so that the same file is not counted again; option `known_files` = how many files are remembered (default 200, 0 = none).
+- *Frame counting.* The exact number of frames of a file is counted in the background after it has been opened (title: "counting frames 37 %"); for a big file on a network drive that can take minutes. The result is remembered in the section `known_files` of `mediamaker.json` (name without folder and size of the file = frames, ...), so that the same file is not counted again; option `known_files` = how many files are remembered (default 200, 0 = none); the button *Clear cache (NN)* beside it (Options => Technical; it acts at once) forgets all NN remembered files.
 - For TV recordings (container formats `.ts` or `.m2t`): *Seek next commercial / end of commercial* look for the pauses that commercials make in a recording (option `pause`);
   the preview shows every picture that the search reads (option `search_pictures`). The search uses the black border (option `crop` above 0)
   or, with `crop = 0`, the station logo (a reference logo made with the button L); improved logo detection: certain disturbances are tolerated
@@ -68,7 +68,7 @@ The history and the details of every change are in [CHANGELOG.md](CHANGELOG.md).
 **Saving and automation**
 - *Save as*: one dialog for all file types; before anything starts it is checked what the chosen type can hold (see below).
   The progress of the save, and of every longer job (the searches, auto crop, dedup scene, the clip around a cut), is shown in the bar at the bottom of
-  the main window; the small red button at its right end (Ctrl+C) cancels it. While such a job runs the window cannot be used; while a file is saved the segments cannot be changed (the middle buttons, the markers, the timeline and most menu entries are off), but the pictures can still be looked at.
+  the main window; the small red button at its right end (or **Esc**, *File => Cancel job*) cancels it; Esc does nothing while no job runs. While such a job runs the window cannot be used; while a file is saved the segments cannot be changed (the buttons beside the list, the markers, the timeline and most menu entries are off), but the pictures can still be looked at.
 - *Batch* writes the job as a bash script (by default `~/MediaMaker.sh`) with the whole job in its comments; *Run now?* runs it in a
   terminal window of its own. *Import* reads a job from such a script again, `run_job.py` runs a script without the user interface.
 - *Backup session / Restore session* keep the segment list, the options and the chapters; *Media info*
@@ -76,53 +76,68 @@ The history and the details of every change are in [CHANGELOG.md](CHANGELOG.md).
 
 ## The buttons beside the list
 
-The column of buttons between the list of segments and the preview works on the selected segment (they do nothing without one; the list gets the focus again afterwards). From top to bottom:
+The two columns of buttons between the list of segments and the preview lie on one grid (a row has the same height in both columns). They work on the selected segment (they do nothing without one; the list gets the focus again afterwards), and every one has a menu entry and a key (see the tooltip). Thin lines separate the groups.
 
-| Button | Tooltip | What it does |
+| Left column | Tooltip | What it does |
 |---|---|---|
-| red X | Remove selected segment | takes the segment out of the list |
-| green arrow up | Shift selected segment up | moves the segment one place up |
-| green arrow down | Shift selected segment down | moves the segment one place down |
-| two pages | Duplicate segment | adds the segment again behind the selected one. A segment that was cut at its end (marker B before the end of the video): the copy starts where the original ends and runs to the end of the video; the preview jumps there and searches the end of the next commercial (*Seek end of commercial*), so that you only confirm the start of the new segment with *Set marker A*. A segment that is not cut: the copy has the full length, without a search |
-| crop frame | Open cropping dialog | sets the margins (top, bottom, left, right) of this segment; they are shown as red bands over the preview. Without own margins the global option `crop` counts |
-| picture | Open/close DeLogo dialog | **DeLogo:** a red rectangle appears over the preview; place it on the station logo (move it, pull the edges). The next click asks "Do you want to activate the DeLogo filter?" and stores the rectangle for the segment; for the next segment it is offered again. **Shift + click: RemoveLogo** (the tooltip changes while Shift is held): choose a frame that shows only the logo; its black and white picture becomes the mask of the removelogo filter |
-| L | Create reference logo from current frame | takes the logo of the current picture as the reference for the search for commercials by the station logo (used when the option `crop` is 0). It needs a DeLogo rectangle or a RemoveLogo mask of the segment, and the logo must be visible in the current picture |
-| trash can | Clear the list | removes all segments after a question |
+| red X | Remove selected segment (Del) | takes the segment out of the list |
+| green arrow up | Shift selected segment up (Alt+Up) | moves the segment one place up |
+| green arrow down | Shift selected segment down (Alt+Down) | moves the segment one place down |
+| two pages | Duplicate selected segment (Ctrl+D) | adds the segment again behind the selected one. A segment that was cut at its end (marker B before the end of the video): the copy starts where the original ends and runs to the end of the video; the preview jumps there and searches the end of the next commercial (*Seek end of commercial*), so that you only confirm the start of the new segment with *Set marker A*. A segment that is not cut: the copy has the full length, without a search |
+| crop frame | Crop selected segment (Ctrl+R) | sets the margins (top, bottom, left, right) of this segment; they are shown as red bands over the preview. Without own margins the global option `crop` counts |
+| picture | Open/close DeLogo dialog (Ctrl+L) | **DeLogo:** a red rectangle appears over the preview; place it on the station logo (move it, pull the edges). The next click asks "Do you want to activate the DeLogo filter?" and stores the rectangle for the segment; for the next segment it is offered again. Shift + click is RemoveLogo, as before (the tooltip changes while Shift is held) |
+| L | Create reference logo from current frame (Ctrl+Alt+L) | takes the logo of the current picture as the reference for the search for commercials by the station logo (used when the option `crop` is 0). It needs a DeLogo rectangle or a RemoveLogo mask of the segment, and the logo must be visible in the current picture |
+| trash can | Clear the list (Ctrl+W) | removes all segments after a question (the same as *File => Close all*) |
 
-## Keyboard shortcuts
+| Right column | Tooltip | What it does |
+|---|---|---|
+| film strip with an arrow | Seek end of commercial (F5) | searches the start of the movie after the commercial |
+| film strip with two blocks | Seek next commercial (F6) | searches the start of the next commercial |
+| two overlapping pictures, crossed out | Dedup scene (F7) | removes a scene that the recording repeats at the cut between two segments |
+| two pictures with a magnifier | Analyze cut point (F8) | makes a clip around the cut and plays it |
+| crop frame with a star (beside Crop) | Auto crop (Ctrl+Shift+A) | counts the black lines at the edge of the current picture and suggests them as the option `crop` |
+| picture with a black square (beside DeLogo) | Open/close RemoveLogo dialog (Ctrl+Shift+L) | **RemoveLogo:** choose a frame that shows only the logo; its black and white picture becomes the mask of the removelogo filter |
+| M | Media info of selected segment (Ctrl+K) | shows the details of the file of the segment (right of the L; also usable while a file is saved) |
 
-The shortcuts of the menu entries (they are shown in the menus too). The other functions have no key; they are reached with the buttons and the menus.
+## Menus and keyboard shortcuts
+
+The menus are *File*, *Segment*, *Tools*, *Config* and *Help*. *Segment* holds what works on the selected segment (the same as the buttons beside the list, and *Media info*), *Tools* the search and analysis functions. The shortcuts are shown in the menus too. The other functions have no key; they are reached with the buttons and the menus. (Before 1.2 there was an *Edit* menu, and the keys were different: Ctrl+L closed the list, Ctrl+C cancelled, Ctrl+V was Dedup scene and so on.)
 
 | Key | Menu | Function |
 |---|---|---|
-| Ctrl+O | File | Open |
-| Ctrl+L | File | Close all |
-| Ctrl+J | File | Delete... (the source files of the list, for good) |
-| Ctrl+N | File | Information... |
-| Ctrl+H | File | Chapters... |
+| Ctrl+O | File | Open... |
+| Ctrl+W | File | Close all |
 | Ctrl+S | File | Save as... |
-| Ctrl+C | File | Cancel the running save or job (the red button beside the progress bar) |
+| Esc | File | Cancel job (the running save or job; the red button beside the progress bar does the same) |
 | Ctrl+B | File | Batch... |
 | Ctrl+M | File | Import... |
-| Ctrl+Q | File | Backup session |
-| Ctrl+Z | File | Restore session... |
-| Ctrl+P | File | Delete session(s)... |
-| Ctrl+X | File | Exit |
-| Ctrl+G | Edit | Reuse source A/V |
-| Ctrl+R | Edit | Auto crop |
-| Ctrl+K | Edit | Media info |
-| Ctrl+Y | Edit | Analyze cut point |
-| Ctrl+V | Edit | Dedup scene |
-| Ctrl+W | Edit | Seek next commercial |
-| Ctrl+U | Edit | Seek end of commercial |
-| Ctrl+F | Config | Profile... |
-| Ctrl+A | Config | Save profile |
-| Ctrl+D | Config | Copy mode (switch) |
+| Ctrl+I | File | Information... |
+| Ctrl+H | File | Chapters... |
+| Ctrl+Shift+B | File => Sessions | Backup session |
+| Ctrl+Shift+R | File => Sessions | Restore session... |
+| Ctrl+J | File | Delete source files... (for good) |
+| Ctrl+Q | File | Exit |
+| Del | Segment | Remove segment |
+| Alt+Up / Alt+Down | Segment | Move up / Move down |
+| Ctrl+D | Segment | Duplicate |
+| Ctrl+R | Segment | Cropping... |
+| Ctrl+Shift+A | Segment | Auto crop |
+| Ctrl+L | Segment | DeLogo... |
+| Ctrl+Shift+L | Segment | RemoveLogo... |
+| Ctrl+Alt+L | Segment | Create reference logo |
+| Ctrl+K | Segment | Media info |
+| F5 | Tools | Seek end of commercial |
+| F6 | Tools | Seek next commercial |
+| F7 | Tools | Dedup scene |
+| F8 | Tools | Analyze cut point |
+| Ctrl+P | Config | Profile... |
+| Ctrl+Shift+P | Config | Save profile |
+| Ctrl+Shift+C | Config | Copy mode (switch) |
 | Ctrl+E | Config | Estimate bitrate(s) |
+| Ctrl+G | Config | Reuse source A/V |
 | Ctrl+T | Config | Options... |
 | F1 | Help | Readme |
-
-In the dialog *Analyze cut point*: left / right arrow = one picture back / forward, space = play / pause.
+| Ctrl+Shift+F1 | Help | Create debug package |
 
 ## Supported formats
 
@@ -152,7 +167,7 @@ the type cannot hold: an error).
 
 *Help => Readme* (F1) shows this file formatted. *Help => About MediaMaker* shows the version and, above all, the **commit** that the program was started from (read from git; a delivered
 program without `.git` reads a file `COMMIT` next to it) and the versions of Python, PySide6, ffmpeg, ffprobe and VLC; "Copy information" puts them into the clipboard for a bug report.
-Only one MediaMaker can run per configuration folder (the segment list, the chapters and the settings exist once); a second start shows a message and ends. The lock is the file `MediaMaker.lock` next to the INI file and is released by the system when the program ends, also after a crash.
+Only one MediaMaker can run per configuration folder (the segment list, the chapters and the settings exist once); a second start shows a message and ends. The lock is the file `mediamaker.lock` next to the settings file and is released by the system when the program ends, also after a crash.
 The About window shows the number of the last commit that went into the program and its date (the date of the last change of the source code in this branch); the AppImages get the file `COMMIT`
 from the build. *Help => Website* opens https://github.com/THN1/mediamaker. In a release version and a candidate *Help => Update...* is switched on if the website has a newer AppImage (a candidate also
 looks for candidates); it opens the page of that release. The check is one request to github.com at the start, in the background, and can be switched off with `update_check=off`.
@@ -179,21 +194,20 @@ Without installing: `python3 mediamaker.py [movie.ts ...]` in the folder of the 
 
 ### Where your files are
 
-The settings (`MediaMaker.ini`), the segment list (`MediaMaker.json`), the sessions and the debug packages are in the folder `~/.config/MediaMaker` (or `$XDG_CONFIG_HOME/MediaMaker`). The environment variable `MEDIAMAKER_INI` names another INI file; the other files are then next to it. At the first start the program makes the INI file with the example profiles in it and asks you to choose the target profile (size, frame rate and bit rates of the new video; you can change it later with Config -> Load profile). `MediaMaker.example.ini` in the program folder shows every setting with its help text. The batch script is `~/MediaMaker.sh` (the option `batch`).
+The settings (`mediamaker.json`: options, profiles, tool paths), the segment list (`segments.json`), the sessions and the debug packages are in the folder `~/.config/MediaMaker` (or `$XDG_CONFIG_HOME/MediaMaker`). The environment variable `MEDIAMAKER_SETTINGS` names another settings file; the other files are then next to it. At the first start the program makes the settings file with the example profiles in it (the files `MediaMaker.ini` and `MediaMaker.json` of version 1.1 and older are taken over once: the INI file is converted and removed, the list is renamed to `segments.json`) and asks you to choose the target profile (size, frame rate and bit rates of the new video; you can change it later with Config -> Load profile). `mediamaker.example.json` in the program folder shows the default options and the example profiles. The batch script is `~/MediaMaker.sh` (the option `batch`).
 
-Development versions (the version number ends in `-dev`, for example when you run the program from a clone) keep these files next to the program instead and have the extra menu *Deploy* (with *Create debug package*).
+Development versions (the version number ends in `-dev`, for example when you run the program from a clone) keep these files next to the program instead.
 
 ### Settings
 
-Settings are made in the options dialog (Config -> Options) and stored in the INI file; every option has a help text there (and in the
-section `[ToolTipText]` of the INI file). Some options of interest: `player=memory|embed` and `paused_preview=vlc|ffmpeg` (the
+Settings are made in the options dialog (Config -> Options) and stored in the settings file (JSON, it can be edited by hand while the program is not running; a damaged file is renamed to `mediamaker.json.bad`); every option has a help text there. Some options of interest: `player=memory|embed` and `paused_preview=vlc|ffmpeg` (the
 preview; with `ffmpeg` the pictures of a stopped film come from ffmpeg and are frame exact), `multitrack=on|off|dvd`, `batch=` (the
 file of the batch script; empty: `~/MediaMaker.sh`), `path_map=` (replaces the beginning of source paths in scripts, e.g. for a network
-drive), `copy_mode_notice=on|off`, `update_check=on|off` (release and candidate only: at the start the website is asked whether a newer AppImage exists, for Help > Update...). `MEDIAMAKER_DEBUG=1` writes a log with times in milliseconds (`mediamaker_debug.log` next to the INI file), `MEDIAMAKER_NO_FILTER=1` shows the unfiltered error output of ffmpeg.
+drive), `copy_mode_notice=on|off`, `update_check=on|off` (release and candidate only: at the start the website is asked whether a newer AppImage exists, for Help > Update...). `MEDIAMAKER_DEBUG=1` writes a log with times in milliseconds (`mediamaker_debug.log` next to the settings file), `MEDIAMAKER_NO_FILTER=1` shows the unfiltered error output of ffmpeg.
 
 ## Bug reports and the debug package
 
-If a search for a commercial or a cut goes wrong, select the segment, put the slider where the search stopped and press **Ctrl+Shift+F1** (there is no menu entry). After a warning it makes the folder `debug/<time>` next to the INI file and a zip file of the same name. It holds what is needed to understand the problem: the values of the segment, what the last search did, the options and versions, the segment list, pictures from the video, and an unchanged piece of the recording of about a minute (with picture and sound). `README.txt` in the package lists the files.
+If a search for a commercial or a cut goes wrong, select the segment, put the slider where the search stopped and press **Ctrl+Shift+F1** (*Help => Create debug package*). After a warning it makes the folder `debug/<time>` next to the settings file and a zip file of the same name. It holds what is needed to understand the problem: the values of the segment, what the last search did, the options and versions, the segment list, pictures from the video, and an unchanged piece of the recording of about a minute (with picture and sound). `README.txt` in the package lists the files.
 
 **The package contains private data**: your settings with the paths of your files, the whole segment list, and a piece of your video. Look at it before you send it to anybody, and delete what should not leave your computer. Attach the zip file to the report (Help -> About MediaMaker -> "Copy information" gives the versions) and say what went wrong, for example that the end of the commercial was found too early or too late, and at about which time.
 

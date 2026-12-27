@@ -57,7 +57,7 @@ echo "== Installing into $PREFIX"
 rm -rf "$APP"
 mkdir -p "$APP" "$(dirname "$BIN")" "$(dirname "$DESKTOP")" "$(dirname "$ICON")"
 (cd "$SRC" && tar --exclude='__pycache__' --exclude='./tests' --exclude='./ui/tests' --exclude='./ui/vorschau' --exclude='./tools' --exclude='./packaging' \
-     --exclude='./.git' --exclude='MediaMaker.ini' --exclude='MediaMaker.json' --exclude='CHANGELOG_PRIVATE.md' -cf - .) | (cd "$APP" && tar -xf -)
+     --exclude='./.git' --exclude='MediaMaker.ini' --exclude='MediaMaker.json' --exclude='mediamaker.json' --exclude='segments.json' --exclude='CHANGELOG_PRIVATE.md' -cf - .) | (cd "$APP" && tar -xf -)
 if git -C "$SRC" rev-parse --show-toplevel >/dev/null 2>&1; then          # a clone: About shows the commit, which is read from the file COMMIT here
     git -C "$SRC" log -1 --format='%H%n%cI%n%s' > "$APP/COMMIT" 2>/dev/null || true
 fi

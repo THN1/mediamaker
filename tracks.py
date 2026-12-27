@@ -12,7 +12,7 @@ DVD mode (a list of VOB files of one title set, see dvd.py) names the tracks by 
 Every part of a DVD (VTS_02_1.VOB, VTS_02_2.VOB ...) is a file of its own whose streams are numbered in the order in which their first packets turn up, so the same sound
 track can be the first in one part and the second in the next (measured), while its id (0x80 for the first AC3 track, 0x20 for the first subtitle track) is the same everywhere.
 
-The two entries are part of the OPTIONS OF THE JOB, not of the settings: the batch file, a session and the import carry them, the INI file never holds them.
+The two entries are part of the OPTIONS OF THE JOB, not of the settings: the batch file, a session and the import carry them, the settings file never holds them.
 Without them (the option is off, or Cancel in the dialog) only the main audio track is processed, and no subtitles.
 """
 from __future__ import annotations

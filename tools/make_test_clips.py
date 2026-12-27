@@ -3,18 +3,18 @@ black border disappears). The pieces are copied without re-encoding (fast, same 
 
 Usage:
     python3 tools/make_test_clips.py FILE --at 1:23:45 [--at 2:01:10 ...] [--before 12] [--after 12] [--out DIR]
-    python3 tools/make_test_clips.py FILE --list MediaMaker.json [--before 12] [--after 12] [--out DIR]
+    python3 tools/make_test_clips.py FILE --list segments.json [--before 12] [--after 12] [--out DIR]
     python3 tools/make_test_clips.py FILE --frame 125998 [--frame ...]        (frame numbers as MediaMaker counts them in the saved list)
 
 --at      time (hh:mm:ss or seconds, counted from the beginning of the recording as VLC shows it) that lies inside the piece, usually the cut
           between movie and commercial
---list    saved list of MediaMaker (MediaMaker.json): one piece around the end of every segment (the commercial begins) and one around the start of
+--list    saved list of MediaMaker (segments.json): one piece around the end of every segment (the commercial begins) and one around the start of
           the next segment (the movie goes on); only segments of FILE are used
 --before/--after   seconds before and behind the time (default 12 each; a piece of 24 seconds is about 15 MB at 5 MBit/s)
 --out     folder for the pieces (default: clips next to the current directory)
 
 Besides the pieces the folder gets clips_info.txt (what was cut from where, the position of the cut inside each piece, ffprobe data) and, with
---list, MediaMaker_clips.json. Please send the folder (zipped) together with MediaMaker.ini.
+--list, MediaMaker_clips.json. Please send the folder (zipped) together with mediamaker.json.
 """
 import argparse
 import json
@@ -54,7 +54,7 @@ def main() -> None:
     ap.add_argument("file")
     ap.add_argument("--at", action="append", default=[], help="time in the file (hh:mm:ss or seconds)")
     ap.add_argument("--frame", action="append", default=[], type=int, help="frame number as in the saved list of MediaMaker")
-    ap.add_argument("--list", help="saved list MediaMaker.json")
+    ap.add_argument("--list", help="saved list segments.json")
     ap.add_argument("--before", type=float, default=12.0)
     ap.add_argument("--after", type=float, default=12.0)
     ap.add_argument("--fps", default="25")

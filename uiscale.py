@@ -2,10 +2,10 @@
 
 The form from the VB6 IDE has fixed pixel positions (central widget 1089 x 436). For a larger display the whole form is scaled by the same factor: the positions and
 sizes of all controls, the font (which all controls inherit) and the symbols of the buttons. The width is then pulled to a usual screen width (e.g. 125 % = 1361 px -> 1366 px):
-the few missing or surplus pixels go into the two gaps next to the column of buttons between the list and the preview, so nothing else changes its proportions."""
+the few missing or surplus pixels go into the two gaps next to the columns of buttons between the list and the preview, so nothing else changes its proportions."""
 
 BASE_WIDTH = 1089                              # width of the central widget in the form (pixels at 100 %)
-COLUMN_X = (512, 544)                          # left edge of the column of buttons and of the preview in the form; the surplus pixels are put in front of these two
+COLUMN_X = (480, 544)                          # left edge of the first column of buttons and of the preview in the form; the surplus pixels are put in front of these two
 STANDARD_WIDTHS = (1280, 1366, 1440, 1600, 1920)
 SNAP = 0.01                                    # a usual width is taken if the scaled width differs from it by at most 1 %
 

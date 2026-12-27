@@ -1,5 +1,35 @@
 # Changes
 
+## 1.2 (2026-12-27)
+
+What is new since 1.1:
+
+**Buttons, menus and keys**
+- The buttons between the list and the preview are in two columns on one grid. Left: Remove, Up, Down, Duplicate | Crop, DeLogo, reference logo L, Media info M | Clear the list.
+  Right: Seek end of commercial, Seek next commercial, Dedup scene, Analyze cut point | Auto crop (beside Crop), RemoveLogo (beside DeLogo; Shift + click on DeLogo still
+  does it). Six new symbols; every tooltip names the key of the function.
+- The menus are now *File*, *Segment* (what works on the selected segment, the same as the buttons, and *Media info*), *Tools* (the search and analysis functions), *Config* and
+  *Help*. *Edit* is gone; *Create debug package* is the last entry of *Help* (Ctrl+Shift+F1 as before).
+- **The keys are new** (the table is in the README): Esc cancels the running job or save (only while one runs), Ctrl+W closes the list, Del / Alt+Up / Alt+Down / Ctrl+D remove, move
+  and duplicate a segment, F5 to F8 are the search and analysis functions, Ctrl+Shift+A is Auto crop, Ctrl+L / Ctrl+Shift+L / Ctrl+Alt+L are DeLogo, RemoveLogo and the reference
+  logo. The keys of 1.1 (for example Ctrl+V for Dedup scene, Ctrl+C for cancel) no longer work.
+
+**Settings**
+- The settings are a JSON file now: `mediamaker.json` (options, profiles, tool paths, last file, copy mode, recent folders, counted files) and `segments.json` (the segment list)
+  replace `MediaMaker.ini` and `MediaMaker.json`. At the first start of 1.2 the old files are taken over (the INI file is converted and removed). A damaged file is renamed to
+  `mediamaker.json.bad`. The environment variable `MEDIAMAKER_INI` is now `MEDIAMAKER_SETTINGS`. Sessions of 1.1 and older can still be restored.
+- Options => Technical: the button **Clear cache (NN)** beside `known_files` forgets the NN files whose frames have been counted (at once, independent of OK or Cancel).
+
+**Preview and searches**
+- The preview shows every film in its display format (2.35:1 with black bands above and below, 4:3 with bands at the sides) instead of stretching it to 16:9. Crop bands and the
+  DeLogo rectangle follow the picture; stored rectangles keep their meaning.
+- During a search for the end or the start of a commercial the slider under the preview runs with the pictures of the search (and returns if the search is cancelled).
+
+**Network drives**
+- Closing the program no longer freezes when VLC hangs in a file on a drive that has stopped answering (SMB via kio-fuse): VLC gets 3 seconds, then the program ends.
+- The Open dialog starts in the folder of the last file only if that folder answers within 2 seconds, otherwise in the home folder. With `MEDIAMAKER_DEBUG=1` the program writes a
+  log and, when the window does not react for 15 seconds, the stacks of all threads (`mediamaker_stacks.log`).
+
 ## 1.1 (2026-11-30)
 
 What is new since 1.0:

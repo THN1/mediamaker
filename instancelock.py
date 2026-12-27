@@ -1,5 +1,5 @@
 """Only one running MediaMaker per configuration folder (like app.PrevInstance in VB6): the segment list, the chapters, the options and the profile exist once
-and must not be changed by two programs at the same time. The lock is a file next to the INI file; the system releases it when the program ends, also after
+and must not be changed by two programs at the same time. The lock is a file next to the settings file; the system releases it when the program ends, also after
 a crash or kill -9 (no stale lock to clean up). The dev version and the public version (--try-release) have their own folders and may run side by side."""
 from __future__ import annotations
 

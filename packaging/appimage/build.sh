@@ -47,7 +47,7 @@ EXTRA=()
 ./venv/bin/pyinstaller --noconfirm --clean --name mediamaker --windowed \
     --paths "$SRC" --paths "$SRC/ui" --paths "$SRC/ui/generated" "${HIDDEN[@]}" \
     --hidden-import ui_frmMain --hidden-import vbqt "${EXTRA[@]}" \
-    --add-data "$SRC/README.md:." --add-data "$SRC/CHANGELOG.md:." --add-data "$SRC/LICENSE:." --add-data "$SRC/MediaMaker.example.ini:." \
+    --add-data "$SRC/README.md:." --add-data "$SRC/CHANGELOG.md:." --add-data "$SRC/LICENSE:." --add-data "$SRC/mediamaker.example.json:." \
     --add-data "$SRC/icons:icons" --add-data "$SRC/ui/generated/icons:icons" \
     "$SRC/mediamaker.py" >pyinstaller.log 2>&1 || { tail -30 pyinstaller.log >&2; exit 1; }
 

@@ -81,7 +81,7 @@ from profiles import (ADVANCED_OPTIONS, multitrack_from_old, GROUP_TEXTS, HIDDEN
                       is_on, onoff, ordered_profile, profile_from_segment, valid_profile_name, validate_options, validate_profile,
                       weighted_bitrate)
 from project import format_hms, load_segments, save_segments, segment_row, timeof  # noqa: E402
-from settings import OUTDATED_TOOLTIPS, DEFAULT_TOOLTIPS, Settings, default_options, format_kv   # noqa: E402
+from settings import DEFAULT_TOOLTIPS, Settings, default_options, format_kv   # noqa: E402
 import vbqt                                                          # noqa: E402
 from ui_frmMain import frmMainBase                                   # noqa: E402
 
@@ -227,6 +227,7 @@ class frmMain(frmMainBase):
         self._show_advanced = False                     # the options dialog shows the advanced options (after an error in one of them)
         self._preview_held = False                      # VLC is not touched while True (duplicate_segment until its search is over)
         self._search_picture_frame = None               # the frame of the last picture of a search that is on screen (search_picture)
+        self._search_slider_start = None                # the slider position before a search whose pictures move the slider (search_picture); None: not searching
         self._stale_still = None                        # frame of the picture that ffmpeg reads for the result of a search when it is not the last picture (seek_done)
         self._vlc_stale = False                         # a picture of a search stays on screen: VLC is not where the slider is (seek_done)
         self._slider_sync_off = False                   # the slider is set without VLC following (seek_done)
@@ -305,8 +306,14 @@ class frmMain(frmMainBase):
     def edit_pairs(self, title: str, pairs: dict, groups=None, start: int = 0) -> Optional[dict]:
         import dialogs
         tooltips = {key: self.settings.tooltip(key) for key in pairs}
+        actions = None
+        if groups is OPTION_GROUPS and "known_files" in pairs:          # the button beside known_files: forget the counted files (at once)
+            n = self.settings.known_count()
+            actions = {"known_files": (f"Clear cache ({n})", self.settings.clear_known_files, "Clear cache (0)",
+                                            "Forgets at once all files whose frames have been counted (section known_files of the settings file). They are counted again when opened with the Open dialog. "
+                                            "Independent of OK or Cancel of this dialog.")}
         return dialogs.edit_pairs(self, title, pairs, tooltips, PRESETS, groups, start, GROUP_TEXTS if groups else None,
-                                  advanced=ADVANCED_OPTIONS if groups is OPTION_GROUPS else None, show_advanced=self._show_advanced)
+                                  advanced=ADVANCED_OPTIONS if groups is OPTION_GROUPS else None, show_advanced=self._show_advanced, actions=actions)
 
     def inform(self, text: str) -> None:
         import dialogs
@@ -381,8 +388,13 @@ class frmMain(frmMainBase):
         app.processEvents()
 
     def choose_file(self) -> str:
-        start = os.path.dirname(self.settings.last) if self.settings.last else ""
+        wanted = os.path.dirname(self.settings.last) if self.settings.last else ""
+        start = wanted if wanted and responsive_dir(wanted) else os.path.expanduser("~")      # (a folder of a network drive that is gone or does not answer would hang the dialog;
+        #                                                                                       with no folder at all Qt takes the one it remembers itself, in ~/.config/QtProject.conf)
+        debug_log(f"Open dialog: start folder {start!r}" + (f" (wanted {wanted!r}: does not answer)" if wanted and wanted != start else ""))
+        began = time.monotonic()
         path, chosen = QtWidgets.QFileDialog.getOpenFileName(self, "Open video", start, OPEN_FILTERS, self._open_filter)
+        debug_log(f"Open dialog closed after {time.monotonic() - began:.1f} s: {path!r}")
         if path and chosen:
             self._open_filter = chosen                                # the next time this file type is the first suggestion (not saved)
         return path
@@ -396,16 +408,15 @@ class frmMain(frmMainBase):
     def options(self) -> dict:
         opts = default_options()
         opts.update(self.settings.options)
-        for key in REMOVED_OPTIONS - {"pad"}:                         # "pad" stays readable (old INI files), see migrate_settings
+        for key in REMOVED_OPTIONS - {"pad"}:                         # "pad" stays readable (old settings files), see migrate_settings
             opts.pop(key, None)
         return opts
 
     def migrate_settings(self) -> None:
-        """Old INI files: "pad" moves from the options to the profile (only if not yet set there), "focus" and the options that were tried
+        """Old settings (also taken over from an settings file): "pad" moves from the options to the profile (only if not yet set there), "focus" and the options that were tried
         for the logo mask (logo_fill, fill_sigma, mask_fill, mask_grow) are dropped.
                 The file is only written if something changes."""
-        changed = self.settings.migrate_legacy_keys()                 # batch, player, dialog_style: now part of options=
-        changed = self.settings.migrate_tools() or changed            # [tools.linux] vlc=: now an option (group Tools); avidemux= is dropped
+        changed = False
         raw = self.settings.options
         if "pad" in raw:
             if "pad" not in self.settings.profile:
@@ -437,8 +448,6 @@ class frmMain(frmMainBase):
                 raw.setdefault(new, raw[old])
                 del raw[old]
                 changed = True
-        wanted = {key: DEFAULT_TOOLTIPS[key] for key in tooltip_keys() if key in DEFAULT_TOOLTIPS}
-        changed = self.settings.sync_tooltips(wanted, tuple(REMOVED_OPTIONS - set(PROFILE_KEYS)) + tuple(RENAMED_OPTIONS), OUTDATED_TOOLTIPS) or changed     # [ToolTipText]: every parameter
         if changed:
             self.settings.set_options(raw)
             self.settings.save()
@@ -462,6 +471,83 @@ class frmMain(frmMainBase):
     # ------------------------------------------------------------------ Start
     UI_SCALE = 125                                                  # percent: the form of the VB6 IDE is 1089 x 436 pixels; it is scaled to 1366 x 545 (the tests use 100)
 
+    # ------------------------------------------------------------------ The two columns of buttons between the list and the preview
+    COLUMN_A, COLUMN_B, ROW_PITCH = 480, 512, 32            # left edges of the columns and the distance of the rows (pixels of the form; the buttons are 25 x 25)
+    LIST_WIDTH = 473                                        # the list is narrower by one column (it was 505)
+    GROUP_LINES = (124, 252)                                # thin lines in the gaps between the groups of buttons: after the row of Duplicate, and above the button Clear
+    # (attribute, symbol, text of the tooltip, menu entry whose shortcut the tooltip names and whose handler the button calls, column x, row); the second column: the commercials,
+    # the analysis, and Auto crop beside Crop, RemoveLogo beside DeLogo
+    NEW_BUTTONS = (
+        ("cmdEndAd", "cmd_endad.png", "Seek end of commercial", "mnuEnd", COLUMN_B, 0),
+        ("cmdNextAd", "cmd_nextad.png", "Seek next commercial", "mnuNext", COLUMN_B, 1),
+        ("cmdDedup", "cmd_dedup.png", "Dedup scene", "mnuDeDup", COLUMN_B, 2),
+        ("cmdCutPoint", "cmd_cutpoint.png", "Analyze cut point", "mnuCutPoints", COLUMN_B, 3),
+        ("cmdAutoCrop", "cmd_autocrop.png", "Auto crop", "mnuAutoCrop", COLUMN_B, 4),
+        ("cmdRemoveLogo", "cmd_removelogo.png", "Open/close RemoveLogo dialog", "mnuRemoveLogo", COLUMN_B, 5),
+    )
+    OLD_BUTTON_TIPS = (("cmdCommand", 0, "Remove selected segment", "mnuRemoveSeg"), ("cmdCommand", 1, "Shift selected segment up", "mnuMoveUp"),
+                       ("cmdCommand", 2, "Shift selected segment down", "mnuMoveDown"), ("cmdCommand", 3, "Clear the list", "mnuClose"),
+                       ("cmdCommand", 4, "Duplicate selected segment", "mnuDuplicate"), ("cmdCommand", 5, "Crop selected segment", "mnuCrop"),
+                       ("cmdLogo", None, "Create reference logo from current frame", "mnuRefLogo"))
+
+    def arrange_buttons(self) -> None:
+        """Two columns of buttons between the list and the preview, on one grid (the rows are the same in both): left the segment (remove, move, duplicate | crop, DeLogo,
+        reference logo L and Media info M | clear the list), right the analysis (end of the commercial, next commercial, dedup, cut point) and beside Crop and DeLogo their partners Auto crop and
+        RemoveLogo. The form of the VB6 IDE has one column; the first column is moved a column to the left here and the second one is added (the list gets narrower), so the
+        form can stay as designed. Done in the pixels of the form, before apply_scale. Idempotent."""
+        if hasattr(self, "new_buttons"):
+            return
+        central = self.centralWidget()
+        pitch, a = self.ROW_PITCH, self.COLUMN_A
+        self.lvwSegments.setGeometry(0, 0, self.LIST_WIDTH, self.lvwSegments.geometry().height())
+        for button, row in ((self.cmdCommand[0], 0), (self.cmdCommand[1], 1), (self.cmdCommand[2], 2), (self.cmdCommand[4], 3), (self.cmdCommand[5], 4),
+                            (self.cmdCommand[6], 5), (self.cmdLogo, 6), (self.cmdCommand[3], 8)):
+            button.setGeometry(a, row * pitch, 25, 25)
+        self.new_buttons = []
+        for attribute, icon, text, entry, x, row in self.NEW_BUTTONS:
+            button = QtWidgets.QPushButton(central)
+            button.setObjectName(attribute)
+            button.setAutoDefault(False)
+            button.setIcon(QtGui.QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons", icon)))
+            button.setGeometry(x, row * pitch, 25, 25)
+            button.setToolTip(f"{text} ({self.SHORTCUTS[entry]})")
+            button.clicked.connect(lambda *_, name=attribute: self.new_button_clicked(name))
+            button.show()                                                   # (made after the window is shown: a child that is added later stays invisible until it is shown)
+            setattr(self, attribute, button)
+            self.new_buttons.append(button)
+        button = QtWidgets.QPushButton("M", central)                       # Media info: a letter like the reference logo L beside it (it is not an edit control: usable while saving)
+        button.setObjectName("cmdMediaInfo")
+        button.setAutoDefault(False)
+        button.setGeometry(self.COLUMN_B, 6 * pitch, 25, 25)
+        button.setToolTip(f"Media info of selected segment ({self.SHORTCUTS['mnuMediaInfo']})")
+        button.clicked.connect(lambda *_: self.new_button_clicked("cmdMediaInfo"))
+        button.show()
+        self.cmdMediaInfo = button
+        self.group_lines = []
+        for y in self.GROUP_LINES:
+            line = QtWidgets.QFrame(central)
+            line.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+            line.setAutoFillBackground(True)
+            line.setStyleSheet("background-color: rgb(154, 160, 166);")
+            line.setGeometry(a, y, self.COLUMN_B + 25 - a, 2)
+            line.show()
+            self.group_lines.append(line)
+        for array, index, text, entry in self.OLD_BUTTON_TIPS:
+            button = getattr(self, array)[index] if index is not None else getattr(self, array)
+            button.setToolTip(f"{text} ({self.SHORTCUTS[entry]})")
+
+    NEW_BUTTON_HANDLERS = {"cmdEndAd": "mnuEnd_Click", "cmdNextAd": "mnuNext_Click", "cmdDedup": "mnuDeDup_Click", "cmdCutPoint": "mnuCutPoints_Click",
+                           "cmdAutoCrop": "mnuAutoCrop_Click", "cmdRemoveLogo": "cmdRemoveLogo_Click", "cmdMediaInfo": "mnuMediaInfo_Click"}
+
+    def new_button_clicked(self, attribute: str) -> None:
+        getattr(self, self.NEW_BUTTON_HANDLERS[attribute])()
+        self.lvwSegments.setFocus()
+
+    def cmdRemoveLogo_Click(self) -> None:
+        """The button RemoveLogo (beside DeLogo): the dialog for the mask of the removelogo filter (before: Shift + click on DeLogo, which still works)."""
+        if self.segment is not None:
+            self.logo_filter(remove=True)
+
     def apply_scale(self) -> None:
         """Scales the form (positions, sizes, font, symbols of the buttons and the preview area), see uiscale.py."""
         scaler = uiscale.apply(self, self.centralWidget(), self.UI_SCALE)
@@ -473,26 +559,28 @@ class frmMain(frmMainBase):
 
     def Form_Load(self):
         self.setWindowTitle(f"MediaMaker {VERSION}")
+        self.arrange_buttons()                                       # (in the pixels of the form: apply_scale scales the new buttons with the others)
         self.apply_scale()
         self.style_delogo_frame()
+        self.make_menu_actions()
         self.arrange_menus()
-        self.add_debug_menu()
-        for button in self.cmdCommand:                               # the symbols of the column of buttons: Qt takes about 16 px, VB6 drew them nearly as large as the button (25 px)
+        for button in [*self.cmdCommand, *self.new_buttons]:         # the symbols of the columns of buttons: Qt takes about 16 px, VB6 drew them nearly as large as the button (25 px)
             button.setIconSize(QtCore.QSize(self.command_icon_size, self.command_icon_size))
         self.mnuCopyMode.setCheckable(True)                          # a switch; its state is remembered for the next start (see below and save_copy_mode)
         if not hasattr(self, "mnuSaveAs"):                           # the form still has "Save as MP4" and "Save as AVI": one entry is enough, the dialog offers all file types
             self.mnuSaveMP4.setText("&Save as...")
             self.mnuSaveAVI.setVisible(False)
-            self.mnuSaveAVI.setShortcut(QtGui.QKeySequence())        # (Ctrl+V of the hidden entry is free now)
+            self.mnuSaveAVI.setShortcut(QtGui.QKeySequence())        # (the hidden entry has no key)
         if hasattr(self, "mnuCalcAudio"):                             # "Estimate audio kb/s" is part of "Estimate bitrate(s)" (one dialog): the second entry of the form is hidden
             self.mnuCalcAudio.setVisible(False)
-            self.mnuCalcAudio.setShortcut(QtGui.QKeySequence())      # (Ctrl+I is free now)
+            self.mnuCalcAudio.setShortcut(QtGui.QKeySequence())      # (the hidden entry has no key)
         self.mnuCalcVideo.setText("&Estimate bitrate(s)")
-        self.mnuDeDup.setShortcut(QtGui.QKeySequence("Ctrl+V"))      # Dedup scene: Ctrl+V (was Ctrl+F8 in the form)
         self.setup_cancel_button()
         self.setup_help_menu()
+        self.apply_shortcuts()
         vbqt.english_shortcuts(self)                                 # the menus are English: "Ctrl+S", not "Strg+S" as Qt writes it on a German system
-        self.logo_tooltip = vbqt.ShiftToolTip(self.cmdCommand[6], "Open/close DeLogo dialog", "Open/close RemoveLogo dialog")
+        self.logo_tooltip = vbqt.ShiftToolTip(self.cmdCommand[6], f"Open/close DeLogo dialog ({self.SHORTCUTS['mnuDeLogo']})",
+                                              f"Open/close RemoveLogo dialog ({self.SHORTCUTS['mnuRemoveLogo']})")
         self.migrate_settings()
         if self.fresh:
             self.segments = []                  # new job: the saved list is discarded
@@ -642,7 +730,7 @@ class frmMain(frmMainBase):
         shown = {k: v for k, v in self.options.items() if k not in HIDDEN_OPTIONS}
         result = self._edit_validated("Options", shown, validate_options, OPTION_GROUPS)
         if result is not None:
-            # What is only in the INI file (hidden keys) is kept; dropped keys disappear.
+            # What is only in the settings file (hidden keys) is kept; dropped keys disappear.
             merged = {k: v for k, v in self.settings.options.items() if k not in REMOVED_OPTIONS}
             merged.update(result)
             self.settings.set_options(merged)
@@ -660,7 +748,7 @@ class frmMain(frmMainBase):
         self.mnuProfile_Click()
 
     def refresh_profile_menu(self) -> None:
-        """Fills the menu "Load profile" with the named profiles of the INI file (VB6: GetAllProfiles)."""
+        """Fills the menu "Load profile" with the named profiles of the settings file (VB6: GetAllProfiles)."""
         names = list(self.settings.profiles)
         menu = self.mnuLoadProfile
         if not self._profile_menu_connected:                           # the menu is built again every time it opens: the tick follows the profile in use
@@ -709,7 +797,7 @@ class frmMain(frmMainBase):
         return self.settings.profile.get("acodec_in", "")
 
     def has_profile(self) -> bool:
-        """Is a target profile active? (A new INI file has none until the user chooses one.)"""
+        """Is a target profile active? (A new settings file has none until the user chooses one.)"""
         return bool(self.settings.profile.get("scale"))
 
     def ask_choice(self, title: str, label: str, items: list, current: int = 0) -> Optional[int]:
@@ -718,10 +806,10 @@ class frmMain(frmMainBase):
         return dialogs.choose_from_list(self, title, label, items, current)
 
     def ask_first_profile(self) -> bool:
-        """No profile is active (the first start with a new INI file): the user is asked to choose one from the list of the profiles. True if one is active afterwards."""
+        """No profile is active (the first start with a new settings file): the user is asked to choose one from the list of the profiles. True if one is active afterwards."""
         if self.has_profile():
             return True
-        if not self.settings.profiles:                                  # an INI file without any named profile (also an older one): the example profiles are put in
+        if not self.settings.profiles:                                  # an settings file without any named profile (also an older one): the example profiles are put in
             self.settings.seed_default_profiles()
             self.settings.save()
             self.refresh_profile_menu()
@@ -1069,7 +1157,7 @@ class frmMain(frmMainBase):
             self.msg(f"File {seg.path} does not exist.")
             return
         self.player.load(seg.path, (seg.width, seg.height))
-        self.player.set_aspect((ifo.video_aspect(seg.path) or "16:9") if self.dvd_mode() else "16:9")       # DVD mode: the format of the title (a 4:3 DVD is shown as 4:3)
+        self.player.set_aspect(self.preview_aspect(seg))
         self.Slider1.blockSignals(True)
         self.Slider1.setRange(seg.first_frame, seg.total_frames)
         self.Slider1.setTickInterval(max((seg.total_frames - seg.first_frame) // 20, 1))
@@ -1831,7 +1919,7 @@ class frmMain(frmMainBase):
 
     COPY_NOTICE = ("Attention: copy mode is switched ON now ({what} was made in copy mode), hence activating output file creation without re-encoding. "
                    "A single video can be cut at a keyframe or several are joined in full length, with or without chapters; cropping, logo filters, rescaling "
-                   "and the output profile are ignored.\n\nTo enable re-encoding, switch copy mode off in the Edit menu.")
+                   "and the output profile are ignored.\n\nTo enable re-encoding, switch copy mode off in the Config menu.")
 
     def notice_box(self, text: str) -> bool:
         """The warning window with the check box "Show this warning next time" (ticked at first); True if it is still ticked."""
@@ -1857,7 +1945,7 @@ class frmMain(frmMainBase):
         return bool(on) and not was
 
     def save_copy_mode(self) -> None:
-        """Copy mode is remembered for the next start ([settings] copy_mode= in the INI file, not an option). Written only when it changes something."""
+        """Copy mode is remembered for the next start (entry copy_mode in the settings file, not an option). Written only when it changes something."""
         self.settings.set_copy_mode(self.mnuCopyMode.isChecked())
 
     def copy_summary(self, plan) -> str:
@@ -1906,15 +1994,12 @@ class frmMain(frmMainBase):
         self.save_copy_mode()
 
     def setup_help_menu(self) -> None:
-        """The menu Help, the last (rightmost) one: Readme (README.md, formatted; F1) and About (name, version, the commit). Made here, the form has no such menu."""
+        """The menu Help, the last (rightmost) one: Readme (README.md, formatted; F1), Website, Update (the AppImage only), About (name, version, the commit), and Create debug package
+        (Ctrl+Shift+F1). Made here, the form has no such menu."""
         menu = self.menuBar().addMenu("&Help")
         self.mnuHelp = menu
         self.mnuReadme = menu.addAction("&Readme")
-        self.mnuReadme.setShortcut(QtGui.QKeySequence("F1"))
         self.mnuReadme.triggered.connect(self.mnuReadme_Click)
-        self.mnuAbout = menu.addAction("&About MediaMaker")
-        self.mnuAbout.triggered.connect(self.mnuAbout_Click)
-        menu.addSeparator()
         self.mnuWebsite = menu.addAction("&Website")
         self.mnuWebsite.triggered.connect(self.mnuWebsite_Click)
         self.update_release = None
@@ -1925,6 +2010,11 @@ class frmMain(frmMainBase):
             self.mnuUpdate.triggered.connect(self.mnuUpdate_Click)
             if self.options.get("update_check", "on") != "off" and not os.environ.get("MEDIAMAKER_NO_UPDATE_CHECK"):
                 QtCore.QTimer.singleShot(1500, self.start_update_check)           # (when the window is there; the check runs in the background)
+        self.mnuAbout = menu.addAction("&About MediaMaker")
+        self.mnuAbout.triggered.connect(self.mnuAbout_Click)
+        menu.addSeparator()
+        self.mnuDebug = menu.addAction("Create &debug package")
+        self.mnuDebug.triggered.connect(lambda *_: self.mnuDebug_Click())
 
     def start_update_check(self, fetch=None) -> None:
         """Asks the website in the background whether a newer AppImage exists; Help > Update... is switched on if so. Every failure is silent."""
@@ -1962,12 +2052,9 @@ class frmMain(frmMainBase):
         details = debugpack.versions_text(VERSION).split("\n", 1)[1]                     # (the first line is "MediaMaker <version>", which the window shows itself)
         helpdialogs.about_dialog(self, VERSION, info, details, commit_line)
 
-    CANCEL_SHORTCUT = "Ctrl+C"                                       # was the shortcut of the menu entry "Cancel save" (mnuCancel)
-
     def setup_cancel_button(self) -> None:
         """The button cmdCancelButton ("Cancel current action", a red cross) at the right end of the progress bar replaces the menu entry "Cancel save": picProgress is made
-        narrower by its own height and the button, as high and wide as the bar, sits in the room. The shortcut of the menu entry (Ctrl+C) belongs to the button now, and the
-        menu entry is hidden. If the form already has cmdCancelButton (made in the VB6 IDE: narrower picProgress, a button next to it) it is used as it is."""
+        narrower by its own height and the button, as high and wide as the bar, sits in the room. The key (Esc) belongs to the menu entry Cancel job. If the form already has cmdCancelButton (made in the VB6 IDE: narrower picProgress, a button next to it) it is used as it is."""
         if not hasattr(self, "cmdCancelButton"):
             bar = self.picProgress
             g = bar.geometry()
@@ -1983,19 +2070,17 @@ class frmMain(frmMainBase):
             button.show()                                               # (made after the window is shown: a child that is added later stays invisible until it is shown)
             button.raise_()
             self.cmdCancelButton = button
-        self.cmdCancelButton.setToolTip("Cancel current action")
-        self.cmdCancelButton.setShortcut(QtGui.QKeySequence(self.CANCEL_SHORTCUT))
-        self.cmdCancelButton.setEnabled(False)
-        if hasattr(self, "mnuCancel"):                                  # the old menu entry: out of the way (its shortcut would clash with the button's)
-            self.mnuCancel.setShortcut(QtGui.QKeySequence())
-            self.mnuCancel.setEnabled(False)
-            self.mnuCancel.setVisible(False)
+        self.cmdCancelButton.setToolTip(f"Cancel current action ({self.SHORTCUTS['mnuCancel']})")
+        self.cmdCancelButton.setEnabled(False)                          # (the key Esc belongs to the menu entry Cancel job, see apply_shortcuts; the button is for the mouse)
 
     def set_cancel_enabled(self, on: bool) -> None:
         """The button can be pressed as long as an action is running whose progress the bar shows (at present: Save as)."""
         button = getattr(self, "cmdCancelButton", None)                 # (not there before the window has been set up)
         if button is not None:
             button.setEnabled(bool(on))
+        entry = getattr(self, "mnuCancel", None)
+        if entry is not None:
+            entry.setEnabled(bool(on))
 
     def cmdCancelButton_Click(self):
         """Cancel current action: whatever shows its progress in the bar (begin_action): the save (ends ffmpeg; the progress is polled regularly, so this takes a moment), a
@@ -2015,10 +2100,9 @@ class frmMain(frmMainBase):
         draw_bar(painter, rect, *self._bar)
 
     def batch_path(self) -> str:
-        """Where the batch script is written: the option `batch` (a leading ~ is the home folder), otherwise the home folder, with the name of the INI file and
-        the extension .sh (MediaMaker.sh)."""
+        """Where the batch script is written: the option `batch` (a leading ~ is the home folder), otherwise the home folder, as MediaMaker.sh."""
         custom = (self.options.get("batch", "") or "").strip()
-        return os.path.expanduser(custom) if custom else os.path.join(os.path.expanduser("~"), os.path.splitext(os.path.basename(self.settings.path))[0] + ".sh")
+        return os.path.expanduser(custom) if custom else os.path.join(os.path.expanduser("~"), version.BATCH_NAME)
 
     def mnuBatch_Click(self):
         """Writes the job as a shell script (by default MediaMaker.sh in the home folder); its comments carry the job for a later import. At the end: Run now?"""
@@ -2094,8 +2178,8 @@ class frmMain(frmMainBase):
 
     # ------------------------------------------------------------------ Chapters (File => Chapters; module chapters.py, dialog chapters_dialog.py)
     def chapters_path(self) -> str:
-        """The chapters file lies next to the INI file (MediaMaker.chapters)."""
-        return os.path.splitext(self.settings.path)[0] + ".chapters"
+        """The chapters file lies next to the settings file (MediaMaker.chapters)."""
+        return os.path.join(os.path.dirname(os.path.abspath(self.settings.path)), version.CHAPTERS_NAME)
 
     def chapters_text(self) -> Optional[str]:
         return chapters.read(self.chapters_path())
@@ -2269,16 +2353,22 @@ class frmMain(frmMainBase):
             self.duplicate_segment()
         elif index == 6:
             shift, self.mouse_shift = self.mouse_shift, False
-            if shift:
-                self.removelogo_select()
-            elif not self.delogo_toggle():
-                self.lvwSegments.setFocus()
-                return
-            self.lblSegment_Upd()                                      # saves the list
+            self.logo_filter(remove=shift)
+            return
         elif index == 5:
             self.crop_segment()
         else:
             return
+        self.lvwSegments.setFocus()
+
+    def logo_filter(self, remove: bool) -> None:
+        """DeLogo (the red rectangle on the logo) or, with remove=True, RemoveLogo (the mask from a frame that only shows the logo) for the selected segment."""
+        if remove:
+            self.removelogo_select()
+        elif not self.delogo_toggle():
+            self.lvwSegments.setFocus()
+            return
+        self.lblSegment_Upd()                                          # saves the list
         self.lvwSegments.setFocus()
 
     # ------------------------------------------------------------------ RemoveLogo filter: mask from a frame that only shows the logo
@@ -2289,6 +2379,17 @@ class frmMain(frmMainBase):
         dialog = frmRemoveLogo(lambda n: self._frame_fn(seg.path, n, seg.fps), frame, seg.first_frame, seg.total_frames - 1, self.shown, self,
                                self.overlay_opacity(), self.aspect_of(seg.path))
         return dialog.exec_dialog()
+
+    def preview_aspect(self, seg: Segment) -> str:
+        """The format ("num:den") in which the preview shows the picture of the segment: the display format of the file (a 2.35:1 film gets black bands above and below,
+        a 4:3 film left and right, see player.fit_rect and delogo_area). DVD mode: the format of the title (IFO file). Unknown: 16:9."""
+        if self.dvd_mode():
+            return ifo.video_aspect(seg.path) or "16:9"
+        ratio = self.aspect_of(seg.path)
+        if not ratio or ratio <= 0:
+            return "16:9"
+        fraction = Fraction(ratio).limit_denominator(1000)
+        return f"{fraction.numerator}:{fraction.denominator}"
 
     def aspect_of(self, path: str):
         """Proportions (width / height) of the picture of a file as a video player shows it (display aspect ratio); cached."""
@@ -2641,58 +2742,103 @@ class frmMain(frmMainBase):
         self.msg(f"{len(failed)} of {total} file(s) could not be deleted" + ("; their segments stay in the list" if main_failed else "") + ":\n"
                  + "\n".join(f"{path}: {why}" for path, why in failed.items()))
 
-    # ------------------------------------------------------------------ Debug package (Ctrl+Shift+F1; in the development version also Deploy => Create debug package)
-    DEBUG_SHORTCUT = "Ctrl+Shift+F1"
+    # ------------------------------------------------------------------ Menus and shortcuts
+    DEBUG_SHORTCUT = "Ctrl+Shift+F1"                                 # Help => Create debug package (see debugpack.py)
     DEBUG_WARNING = ("Create a debug package?\n\n"
                      "The package is meant for a bug report. It contains private data: the settings (options, profile, the paths of your files), the whole segment list, "
                      "pictures from the video, the end of the debug log and an unchanged piece of the recording (about a minute of the video, with picture and sound).\n\n"
                      "Look at the contents (README.txt in the package says what is in it) before you send it to anybody, and remove what should stay private.")
 
-    # ------------------------------------------------------------------ The menus (arranged here; the form from the VB6 IDE has File, Edit and Deploy)
+    # The shortcut of every menu entry (the form of the VB6 IDE has older ones, they are replaced in apply_shortcuts). No key is used twice. Entries without a key are not listed.
+    SHORTCUTS = {
+        "mnuOpen": "Ctrl+O", "mnuClose": "Ctrl+W", "mnuSaveMP4": "Ctrl+S", "mnuCancel": "Esc", "mnuBatch": "Ctrl+B", "mnuImport": "Ctrl+M", "mnuInfo": "Ctrl+I",
+        "mnuChapters": "Ctrl+H", "mnuBackupSession": "Ctrl+Shift+B", "mnuRestoreSession": "Ctrl+Shift+R", "mnuDelete": "Ctrl+J", "mnuExit": "Ctrl+Q",
+        "mnuRemoveSeg": "Del", "mnuMoveUp": "Alt+Up", "mnuMoveDown": "Alt+Down", "mnuDuplicate": "Ctrl+D", "mnuCrop": "Ctrl+R", "mnuAutoCrop": "Ctrl+Shift+A",
+        "mnuDeLogo": "Ctrl+L", "mnuRemoveLogo": "Ctrl+Shift+L", "mnuRefLogo": "Ctrl+Alt+L", "mnuMediaInfo": "Ctrl+K",
+        "mnuEnd": "F5", "mnuNext": "F6", "mnuDeDup": "F7", "mnuCutPoints": "F8",
+        "mnuProfile": "Ctrl+P", "mnuSaveProfile": "Ctrl+Shift+P", "mnuCopyMode": "Ctrl+Shift+C", "mnuCalcVideo": "Ctrl+E", "mnuReuse": "Ctrl+G", "mnuOptions": "Ctrl+T",
+        "mnuReadme": "F1", "mnuDebug": DEBUG_SHORTCUT,
+    }
+    # the captions (with the accelerator letter after &) of the entries of the form that are renamed
+    CAPTIONS = {"mnuOpen": "&Open...", "mnuClose": "C&lose all", "mnuDelete": "&Delete source files...", "mnuInfo": "I&nformation...", "mnuCancel": "&Cancel job",
+                "mnuCutPoints": "&Analyze cut point", "mnuDeDup": "&Dedup scene", "mnuNext": "Seek &next commercial", "mnuEnd": "Seek &end of commercial",
+                "mnuAutoCrop": "&Auto crop", "mnuMediaInfo": "Media &info", "mnuReuse": "&Reuse source A/V"}
+    # entries made in the program (the form has no such entries): attribute, caption, procedure
+    NEW_ENTRIES = (
+        ("mnuRemoveSeg", "&Remove segment", lambda w: w.cmdCommand_Click(0)), ("mnuMoveUp", "Move &up", lambda w: w.cmdCommand_Click(1)),
+        ("mnuMoveDown", "Move &down", lambda w: w.cmdCommand_Click(2)), ("mnuDuplicate", "D&uplicate", lambda w: w.cmdCommand_Click(4)),
+        ("mnuCrop", "&Cropping...", lambda w: w.cmdCommand_Click(5)), ("mnuDeLogo", "De&Logo...", lambda w: w.menu_logo_filter(False)),
+        ("mnuRemoveLogo", "Remove&Logo...", lambda w: w.menu_logo_filter(True)), ("mnuRefLogo", "Create re&ference logo", lambda w: w.cmdLogo_Click()),
+    )
+
+    def make_menu_actions(self) -> None:
+        """The entries for the buttons of the segment (the form only has the buttons), and the renamed captions of the others."""
+        for attribute, caption, procedure in self.NEW_ENTRIES:
+            action = QtGui.QAction(caption, self)
+            action.triggered.connect(lambda *_, run=procedure: run(self))
+            setattr(self, attribute, action)
+        for attribute, caption in self.CAPTIONS.items():
+            if hasattr(self, attribute):
+                getattr(self, attribute).setText(caption)
+
+    def menu_logo_filter(self, remove: bool) -> None:
+        self.mouse_shift = False
+        if self.segment is None:
+            self.msg("Please select a video segment first.")
+        else:
+            self.logo_filter(remove)
+
+    def apply_shortcuts(self) -> None:
+        """Every entry gets its key from SHORTCUTS; the keys of the form (VB6 IDE) that are not listed are taken away. The Cancel key (Esc) belongs to the entry Cancel job, which is
+        switched on only while an action runs (set_cancel_enabled), so Esc does nothing at other times."""
+        for name in [n for n, a in vars(self).items() if n.startswith("mnu") and isinstance(a, QtGui.QAction)]:
+            action = getattr(self, name)
+            keys = self.SHORTCUTS.get(name)
+            if keys or not action.shortcut().isEmpty():
+                action.setShortcut(QtGui.QKeySequence(keys or ""))
+        if hasattr(self, "mnuCancel"):
+            self.mnuCancel.setVisible(True)
+            self.mnuCancel.setEnabled(False)
+
+    # ("title", attribute of the menu, entries): a name is an entry (QAction of the form or of make_menu_actions), None a separator, a tuple a submenu
     MENU_LAYOUT = (
-        ("&File", "mnuFile", ("mnuOpen", "mnuClose", "mnuDelete", None, "mnuInfo", "mnuChapters", None, "mnuSaveMP4", "mnuSaveAVI", "mnuCancel", None, "mnuBatch", "mnuImport", None,
-                              "mnuBackupSession", "mnuRestoreSession", "mnuDeleteSession", None, "mnuExit")),
-        ("&Edit", "mnuEdit", ("mnuReuse", "mnuAutoCrop", None, "mnuMediaInfo", "mnuCutPoints", "mnuDeDup", None, "mnuNext", "mnuEnd")),
-        ("&Config", "mnuConfig", ("mnuProfile", "mnuLoadProfile", "mnuSaveProfile", None, "mnuCopyMode", "mnuCalcVideo", "mnuCalcAudio", None, "mnuOptions")),
-        ("&Deploy", "mnuDeploy", ()),                                  # only in the development version: the entry Create debug package is added by add_debug_menu
+        ("&File", "mnuFile", ("mnuOpen", "mnuClose", None, "mnuSaveMP4", "mnuCancel", "mnuBatch", "mnuImport", None, "mnuInfo", "mnuChapters", None,
+                              ("&Sessions", "mnuSessions", ("mnuBackupSession", "mnuRestoreSession", "mnuDeleteSession")), None, "mnuDelete", None, "mnuExit")),
+        ("&Segment", "mnuSegment", ("mnuRemoveSeg", "mnuMoveUp", "mnuMoveDown", "mnuDuplicate", None, "mnuCrop", "mnuAutoCrop", None, "mnuDeLogo", "mnuRemoveLogo", "mnuRefLogo", None,
+                                   "mnuMediaInfo")),
+        ("&Tools", "mnuTools", ("mnuEnd", "mnuNext", "mnuDeDup", "mnuCutPoints")),
+        ("&Config", "mnuConfig", ("mnuProfile", "mnuLoadProfile", "mnuSaveProfile", None, "mnuCopyMode", "mnuCalcVideo", "mnuReuse", None, "mnuOptions")),
     )
 
     def arrange_menus(self) -> None:
-        """File: files, the list, saving, sessions. Edit: only what works on the selected segment (or on its picture). Config: profile, options. Deploy: development version only.
-        The entries (QActions of the form, with their shortcuts and handlers) are put into new menus; the menus of the form are taken off the bar. Without a development version
-        there is no menu Deploy (self.mnuDeploy is None)."""
+        """File: files, the list, saving, sessions. Segment: what works on the selected segment (the same as the buttons). Tools: the search and analysis. Config: profile, options.
+        Help is added by setup_help_menu. The entries (QActions of the form, with their handlers) are put into new menus; the menus of the form (File, Edit, Deploy) are taken off the
+        bar."""
         bar = self.menuBar()
-        self._form_menus = (self.mnuFile, self.mnuEdit, self.mnuDeploy)            # (they stay alive: the submenu Load profile was made by the first of them)
+        self._form_menus = (self.mnuFile, self.mnuEdit, self.mnuDeploy)            # (they stay alive: the submenu Load profile was made by the second of them)
         for old in self._form_menus:
             bar.removeAction(old.menuAction())
         self.mnuDeploy = None
-        for title, attribute, names in self.MENU_LAYOUT:
-            if attribute == "mnuDeploy" and not is_dev():
-                continue
-            menu = bar.addMenu(title)
-            setattr(self, attribute, menu)
+
+        def fill(menu, names):
             for name in names:
                 if name is None:
                     menu.addSeparator()
+                elif isinstance(name, tuple):
+                    submenu = menu.addMenu(name[0])
+                    setattr(self, name[1], submenu)
+                    fill(submenu, name[2])
                 elif hasattr(self, name):
                     entry = getattr(self, name)
                     menu.addMenu(entry) if isinstance(entry, QtWidgets.QMenu) else menu.addAction(entry)
 
-    def add_debug_menu(self) -> None:
-        """The debug package has a key that is not shown in a menu (DEBUG_SHORTCUT). The development version has the menu Deploy with the entry as well (if the form has an
-        item mnuDebug of its own, designed in VB6, that one is used); the public version does not have the menu Deploy at all."""
-        if self.mnuDeploy is not None:
-            if not hasattr(self, "mnuDebug"):
-                self.mnuDebug = QtGui.QAction("Create debug package", self)
-                self.mnuDebug.triggered.connect(lambda *_: self.mnuDebug_Click())
-            self.mnuDeploy.addAction(self.mnuDebug)
-        self.actDebugKey = QtGui.QAction("Create debug package", self)           # the key works while the window is active, without a menu
-        self.actDebugKey.setShortcut(QtGui.QKeySequence(self.DEBUG_SHORTCUT))
-        self.actDebugKey.triggered.connect(lambda *_: self.mnuDebug_Click())
-        self.addAction(self.actDebugKey)
+        for title, attribute, names in self.MENU_LAYOUT:
+            menu = bar.addMenu(title)
+            setattr(self, attribute, menu)
+            fill(menu, names)
 
     def mnuDebug_Click(self):
-        """Collects what is needed to understand a wrong search or cut of the selected segment in the folder `debug/<time>` next to the INI file
+        """Collects what is needed to understand a wrong search or cut of the selected segment in the folder `debug/<time>` next to the settings file
         and packs it as a zip file (see debugpack.py). Before that the warning says that the package holds private data."""
         seg = self.segment
         if seg is None:
@@ -2705,7 +2851,7 @@ class frmMain(frmMainBase):
         folder = os.path.join(base, stamp)
         index, slider = self.current, self.Slider1.value()
         data = {"seg": dataclasses.replace(seg), "segments": [dataclasses.replace(s) for s in self.segments], "options": self.options, "profile": dict(self.profile),
-                "ref": self.logo_reference(seg), "last_search": dict(self._last_search), "last_save": self._last_save, "project": self.project_path, "ini": self.settings.path,
+                "ref": self.logo_reference(seg), "last_search": dict(self._last_search), "last_save": self._last_save, "project": self.project_path, "settings": self.settings.path,
                 "origin": self.ref_origin.get(seg.mask), "preview": self.player.preview_image()}
         result = {"folder": folder, "zip": os.path.join(base, stamp + ".zip"), "problems": []}
 
@@ -2910,7 +3056,7 @@ class frmMain(frmMainBase):
 
     # ------------------------------------------------------------------ Sessions (File => Backup session / Restore session / Delete session)
     def sessions_directory(self) -> str:
-        """Folder of the sessions: the option sessions_dir (a leading ~ is the home folder), otherwise `sessions` next to the INI file."""
+        """Folder of the sessions: the option sessions_dir (a leading ~ is the home folder), otherwise `sessions` next to the settings file."""
         custom = (self.options.get("sessions_dir", "") or "").strip()
         return os.path.expanduser(custom) if custom else sessions.default_directory(self.settings.path)
 
@@ -2960,7 +3106,7 @@ class frmMain(frmMainBase):
         if not info.ok:
             self.msg(f"The session {info.stamp} is damaged and cannot be restored.")
             return
-        if not self.ask(f"The session {info.stamp} replaces the current " + " and ".join({"list": "segment list", "ini": "settings (INI file)", "chapters": "chapters"}[p] for p in parts)
+        if not self.ask(f"The session {info.stamp} replaces the current " + " and ".join({"list": "segment list", "settings": "settings", "chapters": "chapters"}[p] for p in parts)
                         + (". The current state is saved as a session first, so that you can go back." if backup else ". The current state is NOT saved first.")
                         + "\n\nRestore the session?"):
             return
@@ -2971,12 +3117,12 @@ class frmMain(frmMainBase):
             self.msg(f"The session could not be restored: {e}")
             return
         self.reload_session()
-        self.remember_restore_backup(backup)                         # (a restored INI file brings the value it had in the session)
+        self.remember_restore_backup(backup)                         # (a restored settings file brings the value it had in the session)
         text = f"Session {info.stamp} has been restored." + (f" The state before is saved as session {before.stamp}." if before else "")
         if "list" in parts:
             self.track_choice = tracks.Choice.from_options(info.tracks)               # the choice of the multitrack dialog belongs to the list
         activated = "list" in parts and self.apply_copy_mode(info.copy_mode)       # copy mode belongs to the job, so it comes back with the list
-        self.save_copy_mode()                                        # (a restored INI file has the entry it had in the session: the state of the program counts)
+        self.save_copy_mode()                                        # (a restored settings file has the entry it had in the session: the state of the program counts)
         if activated:
             self.copy_notice("this session", before=text)            # (one window: what was restored, and the warning)
         else:
@@ -3114,9 +3260,9 @@ class frmMain(frmMainBase):
         import dialogs
         dialogs.reference_logo_box(self, text, rgb, ref.rect, ref.edges)
 
-    # ------------------------------------------------------------------ Dedup scene (Ctrl+V; formerly "Overlap segments")
+    # ------------------------------------------------------------------ Dedup scene (F7; formerly "Overlap segments")
     def mnuDeDup_Click(self):
-        """Edit => Dedup scene: if the recording repeats the last pictures of the selected segment at the start of the next one (a duplicate scene),
+        """Tools => Dedup scene: if the recording repeats the last pictures of the selected segment at the start of the next one (a duplicate scene),
         marker B of the first and marker A of the second segment are moved towards each other until the same picture is found (see dedup.py)."""
         if self.segment is None or self.current >= len(self.segments) - 1:
             self.msg("Please select a segment, but not the last one.")
@@ -3181,7 +3327,7 @@ class frmMain(frmMainBase):
                     f"Do you want to check the cut now with \"Analyze cut point\"?"):
             self.mnuCutPoints_Click()
 
-    # ------------------------------------------------------------------ Analyze cut point (Ctrl+Y)
+    # ------------------------------------------------------------------ Analyze cut point (F8)
     def cutpoint_seconds(self) -> float:
         """Length of each of the two pieces before and behind the cut: half of the option cutpoint_length (default 6 seconds; VB6: 3 * 25 frames)."""
         try:
@@ -3479,7 +3625,7 @@ class frmMain(frmMainBase):
                  "frame where the logo is clearly visible.")
 
     def _run_job(self, job, message: str, on_done) -> None:
-        """Work in the background; its progress is shown in the bar at the bottom ("<message>...  <what it is doing>", the percentage from the job), the button Cancel (Ctrl+C)
+        """Work in the background; its progress is shown in the bar at the bottom ("<message>...  <what it is doing>", the percentage from the job), the button Cancel (Esc)
         cancels it, and the window cannot be used meanwhile (block_ui). on_done(result) in the Qt thread. A held preview (duplicate_segment) is released when the job is over:
         before on_done (which shows the result), or, if it failed or was cancelled, by showing the picture at the slider."""
         worker = seek.SeekWorker(job)
@@ -3505,11 +3651,11 @@ class frmMain(frmMainBase):
 
     def begin_action(self, message: str, cancel, block=False, text: Optional[str] = None, percent: float = 1.0) -> bool:
         """An action starts whose progress the bar shows (the save, the searches, auto crop, dedup, the clip around a cut, the debug package). Only one at a time: if another
-        one is running it is said and False returned. `cancel` is called by the button cmdCancelButton (Ctrl+C). block: True or "all" = the window cannot be used meanwhile
+        one is running it is said and False returned. `cancel` is called by the button cmdCancelButton (Esc). block: True or "all" = the window cannot be used meanwhile
         (the jobs, as the modal wait window did before), "edit" = only what changes the segments or the markers cannot be used (the save: looking at the pictures stays
         possible), False = nothing is blocked (see block_ui)."""
         if self._action is not None:
-            self.msg("Another action is still running. Wait until it has ended, or cancel it with the red button (Ctrl+C).")
+            self.msg("Another action is still running. Wait until it has ended, or cancel it with the red button (Esc).")
             return False
         level = "all" if block is True else block
         self._action = {"message": message, "cancel": cancel, "percent": percent, "block": level, "text": text or f"{message}..."}
@@ -3553,7 +3699,7 @@ class frmMain(frmMainBase):
     def edit_controls(self) -> list:
         """What changes the segments or their markers: the middle buttons (remove, move, clear the list, duplicate, reuse, DeLogo), set marker A / B and reset the markers, and
         the timeline (a click moves a marker)."""
-        return [*self.cmdCommand, self.cmdPos[7], self.cmdPos[8], self.cmdPos[11], self.picTimeline]
+        return [*self.cmdCommand, self.cmdLogo, *self.new_buttons, self.cmdPos[7], self.cmdPos[8], self.cmdPos[11], self.picTimeline]
 
     def edit_blocked(self) -> bool:
         """Is the list of segments protected right now (a file is being saved, or a job runs)?"""
@@ -3564,7 +3710,7 @@ class frmMain(frmMainBase):
         shortcuts) are disabled; the bar and the button Cancel stay free. "edit" (the save): only what changes the segments is switched off (edit_controls, and every menu entry
         except ALLOWED_WHILE_SAVING), so that one can still look at the pictures while the file is written. The old states are restored afterwards."""
         if on:
-            entries = [a for a in vars(self).values() if isinstance(a, QtGui.QAction)]
+            entries = [a for a in vars(self).values() if isinstance(a, QtGui.QAction) and a is not getattr(self, "mnuCancel", None)]        # (Cancel job stays as it is)
             if level == "all":
                 central = self.picProgress.parentWidget()
                 cover = QtWidgets.QWidget(central)
@@ -3592,9 +3738,22 @@ class frmMain(frmMainBase):
 
     def worker_finished(self) -> None:
         self.end_action()                                              # (after a cancel nothing else was emitted)
+        if self._search_slider_start is not None:                      # a search without a result (cancelled, failed): the slider goes back to where it was
+            self.move_slider_quietly(self._search_slider_start)
+            self._search_slider_start = None
+            self._search_picture_frame = None
         if not self._vlc_stale:                                        # (the picture of a finished search stays: VLC stays blocked until it is brought to the slider, vlc_fresh)
             self.pictures_over()
         self.release_preview(True)
+
+    def move_slider_quietly(self, frame: int) -> None:
+        """Puts the slider on `frame` without Slider1_Change (the preview and the info are not touched)."""
+        slider = self.Slider1
+        was = slider.blockSignals(True)
+        try:
+            slider.setValue(max(slider.minimum(), min(slider.maximum(), int(frame))))
+        finally:
+            slider.blockSignals(was)
 
     def search_picture(self, frame: int, array) -> None:
         """A picture that the search has just read for a probe (every probe, down to the step width 1): shown in the preview instead of what was there, like a film that runs by.
@@ -3606,6 +3765,9 @@ class frmMain(frmMainBase):
         self.player.images_only = True                           # from the first picture on until the search is over: no picture of VLC or ffmpeg in between (flicker)
         self._search_picture_frame = frame
         seg = self.segment
+        if self._search_slider_start is None:
+            self._search_slider_start = self.Slider1.value()       # (where the slider goes back to if the search ends without a result)
+        self.move_slider_quietly(frame)                           # the slider runs with the pictures; VLC is not asked (no valueChanged)
         self.lblInfo.setText(f"Frame {self.shown(frame)}")                 # the number of the picture that is on screen now (not last_frame: the slider is not there)
         self.lblTime.setText("Time " + timeof(self.shown(frame), seg.fps if seg else Fraction(25)))
         self.player.show_image(QtGui.QImage(array.tobytes(), width, height, width * 3, QtGui.QImage.Format.Format_RGB888).copy())
@@ -3630,7 +3792,7 @@ class frmMain(frmMainBase):
         if show and self.segment is not None:
             self.display_frame(self.Slider1.value())
 
-    # ------------------------------------------------------------------ Auto crop (Ctrl+R)
+    # ------------------------------------------------------------------ Auto crop (Ctrl+Shift+A)
     def mnuAutoCrop_Click(self):
         """Count the black lines at the bottom edge of the currently displayed picture and suggest them as option "crop"."""
         seg = self.segment
@@ -3667,6 +3829,7 @@ class frmMain(frmMainBase):
         if seg is None:
             self.pictures_over()
             return
+        self._search_slider_start = None                                  # (the result is where the slider goes now)
         frame = max(seg.first_frame, min(seg.total_frames, frame))
         if self._search_picture_frame is not None and self.player.supports_images:
             # The last picture of the search stays on screen; VLC is NOT sent there (no playing of the place). It is brought to the slider position when the slider is moved
@@ -3885,15 +4048,48 @@ def tooltip_keys() -> list:
     return keys + [k for k in default_options() if k not in keys]
 
 
-def find_ini() -> str:
-    return version.ini_path()
+def responsive_dir(path: str, timeout: float = 2.0) -> bool:
+    """Is `path` a folder that answers within `timeout` seconds? (A network drive, SMB via kio-fuse, that is gone or hangs would block the program in os.stat for good;
+    so the question is asked in a thread that is left behind when it does not answer.)"""
+    import threading
+    result = []
+    worker = threading.Thread(target=lambda: result.append(os.path.isdir(path)), daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return bool(result and result[0])
+
+
+def enable_hang_diagnostics(folder: str) -> None:
+    """With MEDIAMAKER_DEBUG=1: where is the program stuck? mediamaker_stacks.log gets the stacks of all threads when the window does not react for 15 seconds
+    (a timer in the event loop keeps pushing the alarm back), when the program gets the signal SIGUSR1 (kill -USR1 <pid>) and when it crashes (SIGSEGV, SIGABRT ...).
+    Needs the QApplication."""
+    import faulthandler
+    import signal
+    try:
+        stream = open(os.path.join(folder, "mediamaker_stacks.log"), "w")
+        faulthandler.enable(file=stream, all_threads=True)
+        rearm = lambda: faulthandler.dump_traceback_later(15, repeat=False, file=stream)
+        rearm()
+        timer = QtCore.QTimer()
+        timer.timeout.connect(rearm)
+        timer.start(3000)
+        app_streams.append(timer)
+        if hasattr(signal, "SIGUSR1"):
+            faulthandler.register(signal.SIGUSR1, file=stream, all_threads=True)
+        app_streams.append(stream)                                  # (kept open until the program ends)
+    except Exception as exc:                                        # (diagnosis must never keep the program from starting)
+        print(f"hang diagnostics not available: {exc}", file=sys.stderr)
+
+
+app_streams: list = []
+
+
+def find_settings() -> str:
+    return version.settings_path()
 
 
 def startup_choices(settings: Settings) -> dict:
-    """The options needed before the window exists: dialog_style, player, vlc_args and hide_messages (a list of texts). Settings that
-    used to be keys of their own in [settings] move into options= first."""
-    if settings.migrate_legacy_keys():
-        settings.save()
+    """The options needed before the window exists: dialog_style, player, vlc_args and hide_messages (a list of texts)."""
     options = {**default_options(), **settings.options}
     player = (options["player"] or "memory").strip().lower()
     return {"dialog_style": "list" if options["dialog_style"].strip().lower() == "list" else "tabs",
@@ -3906,10 +4102,14 @@ def main(argv=None) -> int:
     restore_library_path()                                          # AppImage: the programs we start must not see the libraries of the bundle
     argv = list(sys.argv if argv is None else argv)
     files = [os.path.abspath(os.path.expanduser(f)) for f in argv[1:] if not f.startswith("-")]
-    ini = find_ini()
-    new_ini = not os.path.exists(ini)
-    settings = Settings(ini)
-    if new_ini:                                                     # the first start: the example profiles are in the INI file, the user chooses one below
+    settings_file = find_settings()
+    folder = os.path.dirname(os.path.abspath(settings_file))
+    os.makedirs(folder, exist_ok=True)
+    import legacy_ini
+    legacy_ini.adopt_old_files(folder, os.path.basename(settings_file), version.SEGMENTS_NAME, version.OLD_INI_NAME, version.OLD_LIST_NAME, version.OLD_CSV_NAME)    # (up to 1.1: MediaMaker.ini, MediaMaker.json)
+    new_file = not os.path.exists(settings_file)
+    settings = Settings(settings_file)
+    if new_file:                                                    # the first start: the example profiles are in the settings file, the user chooses one below
         settings.seed_default_profiles()
         settings.save()
     # Settings needed before the window exists (they are options, see startup_choices).
@@ -3929,21 +4129,23 @@ def main(argv=None) -> int:
     if player_kind == "embed" and sys.platform.startswith("linux"):
         os.environ.setdefault("QT_QPA_PLATFORM", "xcb")             # libvlc draws into an X11 window (XWayland)
     app = QtWidgets.QApplication(argv)
-    lock = InstanceLock(os.path.splitext(ini)[0] + ".lock")
+    lock = InstanceLock(os.path.join(folder, version.LOCK_NAME))
     if not lock.acquire():                                          # (like app.PrevInstance in VB6: the segment list, chapters and settings exist once)
         pid = lock.holder()
         QtWidgets.QMessageBox.warning(None, "MediaMaker", "MediaMaker is already running" + (f" (process {pid})" if pid else "") + " with this configuration folder.\n\n"
-                                      f"{os.path.dirname(ini)}\n\nOnly one instance may change the segment list, the chapters and the settings. Close the other one first.")
+                                      f"{folder}\n\nOnly one instance may change the segment list, the chapters and the settings. Close the other one first.")
         return 1
     app._instance_lock = lock                                       # (held until the program ends)
+    if os.environ.get("MEDIAMAKER_DEBUG"):
+        enable_hang_diagnostics(folder)
     protect_none_refcount()                                         # (see there: PySide6 takes the count of None down until Python aborts)
     none_watch = None
     vbqt.apply_light_theme(app)
     from player import debug_log, MemoryVlcPlayer, VlcPlayer
-    project = os.path.splitext(ini)[0] + ".json"
-    legacy = os.path.splitext(ini)[0] + ".csv"
-    if not files and not os.path.exists(project) and os.path.exists(legacy):
-        save_segments(project, load_segments(legacy))               # take over list from the VB6 version
+    project = os.path.join(folder, version.SEGMENTS_NAME)
+    if settings.load_error:
+        QtWidgets.QMessageBox.warning(None, "MediaMaker", f"The settings file {settings_file} could not be read ({settings.load_error}).\n\nIt was renamed to {os.path.basename(settings_file)}.bad; "
+                                      "the program starts with empty settings.")
     # With video file(s) as parameter a new job with an empty segment list begins; without parameter the
     # most recently saved list is used again.
     player = (VlcPlayer if player_kind == "embed" else MemoryVlcPlayer)(choices["vlc_args"])
@@ -3957,6 +4159,14 @@ def main(argv=None) -> int:
         window.OpenVideo(f)
     code = app.exec()
     player.shutdown()                                               # (calling it several times is harmless)
+    if getattr(player, "stuck", False):                             # VLC hangs in a read of a network drive that does not answer: nothing more can be done properly;
+        debug_log("the program ends without waiting for VLC")      # everything of the user is saved already, so end at once (otherwise the process stays for good)
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        os._exit(code)
     return code
 
 

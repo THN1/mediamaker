@@ -257,7 +257,7 @@ def choose_from_list(parent, title: str, label: str, items: list, current: int =
 
 
 def edit_pairs(parent, title: str, pairs: dict, tooltips: dict, presets: dict, groups=None, start: int = 0,
-               texts=None, advanced=None, show_advanced: bool = False) -> Optional[dict]:
+               texts=None, advanced=None, show_advanced: bool = False, actions=None) -> Optional[dict]:
     """Shows one row per key (caption with explanation, input field, a selection list for suggestions).
 
         Returns: the changed values as a dictionary or None on cancel. Replaces frmProfile from VB6, without enlarging the window
@@ -271,6 +271,9 @@ def edit_pairs(parent, title: str, pairs: dict, tooltips: dict, presets: dict, g
         advanced = {heading: (key, ...)}: on such a page these keys follow the other rows under a check box "Show advanced options", which is OFF every time the dialog
         opens (show_advanced=True: ON, used when an advanced value was wrong); the rows appear when it is ticked, and only then can they be changed (their values are
         returned unchanged otherwise).
+
+        actions = {key: (caption, run, caption after the click, tooltip of the button)}: beside the field of that key (then half as wide) a button; a click does the action (the button is disabled, the caption
+        names the result), `run()` is called at once: an independent action, whether the dialog ends with OK or Cancel does not matter.
     """
     dialog = QtWidgets.QDialog(parent)
     dialog.setWindowTitle(title)
@@ -302,6 +305,21 @@ def edit_pairs(parent, title: str, pairs: dict, tooltips: dict, presets: dict, g
                 getters[key] = editor.text
             label.setToolTip(tip)
             editor.setToolTip(tip)
+            if key in (actions or {}):
+                editor.setMinimumWidth(field_width // 2)
+                caption = actions[key][0]
+                holder = QtWidgets.QWidget()
+                line = QtWidgets.QHBoxLayout(holder)
+                line.setContentsMargins(0, 0, 0, 0)
+                line.addWidget(editor)
+                action_button = QtWidgets.QPushButton(caption)
+                action_button.setAutoDefault(False)
+                action_button.setToolTip(wrap_tooltip(actions[key][3]) if len(actions[key]) > 3 else "")
+                action_button.clicked.connect(lambda *_, k=key, b=action_button: (actions[k][1](), b.setEnabled(False), b.setText(actions[k][2])))
+                line.addWidget(action_button)
+                form.addRow(label, holder)
+                made.append((label, holder))
+                continue
             form.addRow(label, editor)
             made.append((label, editor))
         return made

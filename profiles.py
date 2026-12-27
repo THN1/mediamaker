@@ -213,7 +213,7 @@ def wrapped_lines(text_width: int, field_width: int, min_lines: int = 1, max_lin
     return max(min_lines, min(max_lines, -(-text_width // usable)))
 
 
-# The profiles that a new INI file starts with (the same as in the section [profiles] of MediaMaker.example.ini; a test compares them).
+# The profiles that a new settings file starts with (the same as in the section [profiles] of mediamaker.example.json; a test compares them).
 DEFAULT_PROFILES = {
     'SD': 'description="SD 720x404, 29.97 FPS, 2048 and 128 KBit/s" scale="720:404" sws_flags="lanczos" fps="29.970" bv="2048k" acodec_in="aac" acodec_out="aac" ar="44100" ba="128k"',
     'SD [854x480]': 'description="SD 854x480 1024 KBit/s 25 FPS" scale="854:480" sws_flags="lanczos" fps="25.000" bv="1024k" acodec_in="aac" acodec_out="aac" ar="44100" ba="128k"',
